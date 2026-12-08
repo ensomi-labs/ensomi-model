@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
 """Head rows from audio for R2: a whole-song beat grid, then the heads one canonical beat at a time.
 
 A path beside R2, outside its plan. BeatThis and the legacy grid fitter give the song's beat grid

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
 """Calibration harness v0 for the chart evaluator.
 
 - ``access``: the one door to the corpus; refuses the held-out split and logs every call.

@@ -108,6 +108,7 @@ released weights; the [README](README.md#generate-a-chart) has the download.
 
 ## Licence
 
-Code contributions are made under the repository's licence, `AGPL-3.0-only`.
-The released weights on Hugging Face are licensed separately, Ensomi R2's under
-MIT; see the [README](README.md#license).
+Code contributions are made under the repository's licence, `Apache-2.0`
+([`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Future open weights and datasets
+use `CC-BY-4.0`; already-published Ensomi R2 weights on Hugging Face remain
+licensed separately under MIT (see the [README](README.md#license)).

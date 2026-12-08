@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
 """The legacy BeatThis grid fitter, cut to the call the audio-rows path makes.
 
 Source: ``src/ensomi_model/timing/grid_fitting`` at ``5c56e28`` (branch ``legacy/v2``), run with its

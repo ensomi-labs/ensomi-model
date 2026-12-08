@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
 """osu! parsing, timing, metadata, hitobject, and difficulty primitives."""
 
 from ensomi_model.osu_core.difficulty import (

@@ -13,7 +13,7 @@ it can and cannot do yet.
 | | |
 | --- | --- |
 | Weights | [`sed-i/ensomi-r2`](https://huggingface.co/sed-i/ensomi-r2) on Hugging Face, MIT |
-| Code | tags `r2-1.0.1` and `rows-1.0.1`, with `timing-1.0`; `r2-1.0` and `rows-1.0` mark the first release commit; AGPL-3.0-only |
+| Code | tags `r2-1.0.1` and `rows-1.0.1`, with `timing-1.0`; `r2-1.0` and `rows-1.0` mark the first release commit (released under `AGPL-3.0-only`; repository now `Apache-2.0`) |
 | Components | a timing system (no trained weights of its own), a rows model (2.1M parameters) and R2 (2.4M parameters) |
 | Input | an audio file, a star rating from 2 up to 6, optional requests |
 | Output | a legal osu!mania 4K `.osz` with the audio, and a receipt of every setting used |
@@ -463,7 +463,7 @@ table, ONNX graphs, examples, previews and model card) is licensed MIT. BeatThis
 parts, `onnx/beatthis.onnx`, an ONNX export of its `final0` checkpoint, and its
 front-end arrays `onnx/beatthis-mel-filter.bin` and `onnx/beatthis-hann-window.bin`,
 are MIT under BeatThis's own copyright notice (`onnx/BeatThis-LICENSE.txt`, which
-`runtime.json` names). The code is AGPL-3.0-only. The Python system reads nothing in `onnx/`:
+`runtime.json` names). The code was released under `AGPL-3.0-only` at those tags and is now licensed `Apache-2.0`. The Python system reads nothing in `onnx/`:
 the `beat_this` package downloads BeatThis (code and weights, MIT) from its
 authors.
 

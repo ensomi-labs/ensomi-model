@@ -96,9 +96,10 @@ each line of work to its ref.
 
 ## License
 
-The code is licensed under the GNU Affero General Public License v3.0 only
-(`AGPL-3.0-only`, [`LICENSE`](LICENSE)). Ensomi R2's files on Hugging Face are
-licensed separately under MIT, with BeatThis's own MIT notice for its parts in
-`onnx/`, as the [card](https://huggingface.co/sed-i/ensomi-r2#licence) states.
-BeatThis, which the Python timing system downloads from its authors, is MIT
-licensed.
+The code is licensed under the Apache License, Version 2.0
+(`Apache-2.0`, [`LICENSE`](LICENSE), [`NOTICE`](NOTICE)). Future open model
+weights and datasets are licensed under `CC-BY-4.0`. Already-published
+Ensomi R2 files on Hugging Face remain licensed separately under MIT, with
+BeatThis's own MIT notice for its parts in `onnx/`, as the
+[card](https://huggingface.co/sed-i/ensomi-r2#licence) states. BeatThis,
+which the Python timing system downloads from its authors, is MIT licensed.

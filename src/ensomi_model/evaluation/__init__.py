@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
 """Corpus-referenced evaluation of generated charts.
 
 A generated chart is judged by how close it is to the ranked and loved corpus,

@@ -6,8 +6,8 @@ build-backend = "setuptools.build_meta"
 name = "ensomi-model"
 version = "0.1.0"
 requires-python = ">=3.10,<3.13"
-license = "AGPL-3.0-only"
-license-files = ["LICENSE"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
 dependencies = [
     "numpy==1.26.4",
     "pandas==2.3.3",
