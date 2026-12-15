@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
+version = 1
+
+[runner]
+cache = { enabled = true, location = ".alint/cache" }
+rule_concurrency = 2
+stats = false
+timeout_ms = 180000
+
+[[providers]]
+id = "agy"
+
+[[providers.models]]
+id = "gemini-4-neon"
+name = "Gemini 4 Neon (High via agy ACP)"
+driver = "acp"
+command = "node"
+args = ["tools/agy_acp_bridge.mjs", "--model", "gemini-4-neon", "--thought-level", "high"]
+size = "large"

@@ -3,6 +3,9 @@ dataset/**
 uv.lock
 
 .venv/
+node_modules/
+.alint/*
+!.alint/config.toml
 __pycache__/
 *.py[cod]
 *.egg-info/
