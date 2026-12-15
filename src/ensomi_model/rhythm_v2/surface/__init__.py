@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from .accent_decoder import SurfaceAccentDecoder
 from .base import Layer3SurfaceDecoder
 
-__all__ = ["Layer3SurfaceDecoder"]
+__all__ = ["Layer3SurfaceDecoder", "SurfaceAccentDecoder"]

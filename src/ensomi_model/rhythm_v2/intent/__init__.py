@@ -6,5 +6,30 @@
 from __future__ import annotations
 
 from .base import CompiledIntent, IntentCompiler, RepeatGraph
+from .compiler import StatelessIntentCompiler
+from .rational_comb import (
+    AcousticCombContext,
+    RationalTatumComb,
+    build_acoustic_comb_context,
+    discover_bidirectional_clocks,
+    query_onset_ac_lag,
+    query_onset_phase_comb,
+    query_ssm_lag,
+)
+from .repeat_graph import SongRepeatGraph, extract_verified_digital_clocks
 
-__all__ = ["CompiledIntent", "IntentCompiler", "RepeatGraph"]
+__all__ = [
+    "AcousticCombContext",
+    "CompiledIntent",
+    "IntentCompiler",
+    "RationalTatumComb",
+    "RepeatGraph",
+    "SongRepeatGraph",
+    "StatelessIntentCompiler",
+    "build_acoustic_comb_context",
+    "discover_bidirectional_clocks",
+    "extract_verified_digital_clocks",
+    "query_onset_ac_lag",
+    "query_onset_phase_comb",
+    "query_ssm_lag",
+]

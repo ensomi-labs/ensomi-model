@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Ensomi Labs
+
+"""Multi-task losses for N1 Phi_theta training.
+
+Includes:
+- Class-balanced focal BCE for sparse onset / accent / roll / bar-novelty heads.
+- Exact global-song-offset delta_song marginalization via LogSumExp over [-25, +25] ms
+  for ranked chart note-head supervision (zero inferred downbeats).
+- Heteroscedastic uncertainty & dispersion-lag calibration losses.
+- Multi-bar InfoNCE contrastive loss for L2-normalized 50 Hz `sim_embed_50`.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import Tensor
+import torch.nn.functional as F
+
+CHART_SHIFT_FRAMES: tuple[int, ...] = (-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5)  # [-25, +25] ms @ 200 Hz
+
+
+def focal_pos_weighted_bce(
+    logits: Tensor,
+    targets: Tensor,
+    mask: Tensor | None = None,
+    *,
+    pos_weight: float = 6.0,
+    gamma: float = 1.5,
+    peak_power: float = 1.5,
+) -> Tensor:
+    """Focal BCE with peak-centered positive weighting for sharp sparse event localization."""
+    bce = F.binary_cross_entropy_with_logits(logits, targets, reduction="none")
+    prob = torch.sigmoid(logits)
+    p_t = prob * targets + (1.0 - prob) * (1.0 - targets)
+    focal = (1.0 - p_t).clamp(min=1e-4) ** gamma
+    peak_w = targets.clamp(0.0, 1.0).pow(peak_power).to(logits.dtype)
+    weights = 1.0 + (pos_weight - 1.0) * peak_w
+    loss = focal * weights * bce
+    if mask is not None:
+        m = mask.to(logits.dtype)
+        denom = m.sum().clamp(min=1.0)
+        return (loss * m).sum() / denom
+    return loss.mean()
+
+
+def offset_marginalized_chart_bce(
+    logits_list: tuple[Tensor, ...],
+    targets_list: tuple[Tensor, ...],
+    masks_list: tuple[Tensor, ...],
+    pos_weights: tuple[float, ...],
+    *,
+    shifts: tuple[int, ...] = CHART_SHIFT_FRAMES,
+    prior_sigma_frames: float = 2.4,
+    temperature: float = 8.0,
+) -> Tensor:
+    """Exact LogSumExp marginalization over global song offset delta_song in [-25, +25] ms.
+
+    Jointly shifts all chart-supervised heads by the same discrete song offset k per item
+    in the batch, letting posterior shift responsibilities align chart note-heads to physical
+    audio transients without blurring peaks or inferring fake downbeats.
+    """
+    bsz, seq_len = logits_list[0].shape
+    max_shift = max(abs(s) for s in shifts)
+    if seq_len <= 2 * max_shift + 4:
+        return torch.zeros((), device=logits_list[0].device, dtype=logits_list[0].dtype)
+
+    sl_lo = max_shift
+    sl_hi = seq_len - max_shift
+    core_len = float(sl_hi - sl_lo)
+    shift_losses: list[Tensor] = []
+
+    for shift in shifts:
+        per_item_nll = torch.zeros(bsz, device=logits_list[0].device, dtype=logits_list[0].dtype)
+        for logits, targets, mask, pw in zip(logits_list, targets_list, masks_list, pos_weights, strict=True):
+            z = logits[:, sl_lo:sl_hi]
+            y = targets[:, sl_lo + shift : sl_hi + shift]
+            m = mask[:, sl_lo + shift : sl_hi + shift].to(z.dtype)
+            bce = F.binary_cross_entropy_with_logits(z, y, reduction="none")
+            w = 1.0 + (pw - 1.0) * y.clamp(0.0, 1.0).pow(1.5).to(z.dtype)
+            per_item_nll = per_item_nll + (bce * w * m).sum(dim=1)
+        prior_pen = 0.5 * (float(shift) / prior_sigma_frames) ** 2
+        shift_losses.append(per_item_nll / core_len + prior_pen * (1.0 / core_len))
+
+    stacked = torch.stack(shift_losses, dim=1)  # (B, K)
+    # Soft-min (exact negative LogSumExp marginalization over discrete global offset grid)
+    neg_scaled = -stacked * (core_len / temperature)
+    log_k = math.log(float(len(shifts)))
+    marg = -(torch.logsumexp(neg_scaled, dim=1) - log_k) * (temperature / core_len)
+    return marg.mean()
+
+
+def multibar_contrastive_loss(
+    sim_embed_50: Tensor,
+    bar_phase_50: Tensor,
+    bar_index_50: Tensor,
+    valid_mask_50: Tensor,
+    *,
+    temperature: float = 0.14,
+    max_anchors_per_item: int = 32,
+) -> Tensor:
+    """InfoNCE contrastive loss aligning homologous bar-phase frames inside `sim_embed_50`."""
+    device = sim_embed_50.device
+    dtype = sim_embed_50.dtype
+    bsz, t50, _ = sim_embed_50.shape
+    total_loss = torch.zeros((), device=device, dtype=dtype)
+    used = 0
+
+    for b in range(bsz):
+        valid = valid_mask_50[b] > 0.5
+        if int(valid.sum().item()) < 24:
+            continue
+        emb = sim_embed_50[b, valid]  # (N, 32), already L2-normalized
+        phase = bar_phase_50[b, valid]  # (N,) in [0, 1)
+        bidx = bar_index_50[b, valid]  # (N,) integer bar index
+        n_pts = emb.shape[0]
+        if n_pts > max_anchors_per_item * 3:
+            step = max(1, n_pts // (max_anchors_per_item * 3))
+            emb = emb[::step]
+            phase = phase[::step]
+            bidx = bidx[::step]
+            n_pts = emb.shape[0]
+        if n_pts < 12:
+            continue
+
+        # Circular phase distance on [0, 1)
+        dp = torch.abs(phase[:, None] - phase[None, :])
+        circ_dp = torch.minimum(dp, 1.0 - dp)
+        diff_bar = bidx[:, None] != bidx[None, :]
+        pos_mask = (circ_dp <= 0.045) & diff_bar
+        neg_mask = circ_dp >= 0.14
+
+        has_pos = pos_mask.any(dim=1) & neg_mask.any(dim=1)
+        if not bool(has_pos.any().item()):
+            continue
+
+        sim = torch.matmul(emb, emb.transpose(0, 1)) / temperature
+        eye = torch.eye(n_pts, device=device, dtype=torch.bool)
+        sim_masked = sim.masked_fill(eye, -1e4)
+
+        # Multi-positive InfoNCE: log(sum_{pos} exp(s)) - log(sum_{pos U neg} exp(s))
+        pos_logits = sim_masked.masked_fill(~pos_mask, -1e4)
+        denom_mask = pos_mask | neg_mask
+        denom_logits = sim_masked.masked_fill(~denom_mask, -1e4)
+
+        log_pos = torch.logsumexp(pos_logits[has_pos], dim=1)
+        log_den = torch.logsumexp(denom_logits[has_pos], dim=1)
+        total_loss = total_loss + (log_den - log_pos).mean()
+        used += 1
+
+    if used == 0:
+        return torch.zeros((), device=device, dtype=dtype)
+    return total_loss / float(used)
+
+
+def _weighted_disperser_loss(pred: Tensor, target: Tensor, mask: Tensor) -> tuple[Tensor, float]:
+    """Scale-calibrated SmoothL1 (beta=10 ms) with 4.5x upweighting on active Disperser frames."""
+    m = mask.to(pred.dtype)
+    if float(m.sum().item()) < 1.0:
+        return torch.zeros((), device=pred.device, dtype=pred.dtype), 0.0
+    active_disp = (target > 0.005).to(pred.dtype)
+    w = m * (1.0 + 3.5 * active_disp)
+    raw = F.smooth_l1_loss(pred, target, beta=0.01, reduction="none")
+    loss = (raw * w).sum() / w.sum().clamp(min=1.0)
+    pos_m = m * active_disp
+    pos_sum = float(pos_m.sum().item())
+    mae_ms = (
+        float(((pred - target).abs() * pos_m).sum().item() / pos_sum * 1000.0)
+        if pos_sum >= 1.0
+        else 0.0
+    )
+    return loss, mae_ms
+
+
+def _compute_exact_subset_loss(
+    preds: dict[str, Tensor],
+    batch: dict[str, Tensor],
+    idx: Tensor,
+) -> tuple[Tensor, dict[str, float]]:
+    l_pulse = focal_pos_weighted_bce(
+        preds["pulse_attack_logit"][idx], batch["pulse_attack"][idx], batch["pulse_attack_mask"][idx], pos_weight=7.5
+    )
+    l_heavy = focal_pos_weighted_bce(
+        preds["accent_heavy_logit"][idx], batch["accent_heavy"][idx], batch["accent_mask"][idx], pos_weight=8.5
+    )
+    l_sec = focal_pos_weighted_bce(
+        preds["accent_sec_logit"][idx], batch["accent_sec"][idx], batch["accent_mask"][idx], pos_weight=6.5
+    )
+    l_tatum = focal_pos_weighted_bce(
+        preds["tatum_fine_logit"][idx], batch["tatum_fine"][idx], batch["tatum_mask"][idx], pos_weight=5.0
+    )
+    l_active = F.binary_cross_entropy_with_logits(preds["pulse_active_logit"][idx], batch["pulse_active"][idx])
+    l_roll_d = focal_pos_weighted_bce(
+        preds["hf_roll_density_logit"][idx], batch["hf_roll_density"][idx], batch["roll_mask"][idx], pos_weight=14.0
+    )
+    l_roll_p = focal_pos_weighted_bce(
+        preds["roll_prob_400_logit"][idx], batch["roll_prob_400"][idx], batch["roll_mask"][idx], pos_weight=14.0
+    )
+    l_bar = focal_pos_weighted_bce(
+        preds["bar_novelty_50_logit"][idx], batch["bar_novelty_50"][idx], batch["bar_mask_50"][idx], pos_weight=9.0
+    )
+    sig_mask = batch["sigma_mask"][idx]
+    l_sigma = (
+        F.smooth_l1_loss(preds["sigma_pcenter"][idx], batch["sigma_pcenter"][idx], beta=0.005, reduction="none") * sig_mask
+    ).sum() / sig_mask.sum().clamp(min=1.0)
+    l_disp, disp_mae_ms = _weighted_disperser_loss(
+        preds["disp_lag_s"][idx], batch["disp_lag_s"][idx], batch["disp_mask"][idx]
+    )
+    l_contrast = multibar_contrastive_loss(
+        preds["sim_embed_50"][idx],
+        batch["bar_phase_50"][idx],
+        batch["bar_index_50"][idx],
+        batch["bar_mask_50"][idx],
+    )
+
+    exact_total = (
+        1.7 * l_pulse
+        + 1.0 * l_heavy
+        + 0.8 * l_sec
+        + 1.15 * l_tatum
+        + 1.2 * l_active
+        + 1.2 * (l_roll_d + l_roll_p)
+        + 0.8 * l_bar
+        + 16.0 * l_sigma
+        + 32.0 * l_disp
+        + 0.35 * l_contrast
+    )
+    metrics = {
+        "l_pulse": float(l_pulse.item()),
+        "l_tatum": float(l_tatum.item()),
+        "l_active": float(l_active.item()),
+        "l_roll": float((l_roll_d + l_roll_p).item()),
+        "l_disp": float(l_disp.item()),
+        "l_contrast": float(l_contrast.item()),
+    }
+    if disp_mae_ms > 0.0:
+        metrics["disp_mae_ms"] = disp_mae_ms
+    return exact_total, metrics
+
+
+def _compute_chart_subset_loss(
+    preds: dict[str, Tensor],
+    batch: dict[str, Tensor],
+    cidx: Tensor,
+) -> tuple[Tensor, dict[str, float]]:
+    l_chart_marg = offset_marginalized_chart_bce(
+        (preds["tatum_fine_logit"][cidx], preds["accent_heavy_logit"][cidx]),
+        (batch["tatum_fine"][cidx], batch["accent_heavy"][cidx]),
+        (batch["tatum_mask"][cidx], batch["accent_mask"][cidx]),
+        (5.0, 7.5),
+    )
+    active_m = batch["pulse_active_mask"][cidx]
+    active_t = batch["pulse_active"][cidx]
+    l_chart_active = (
+        F.binary_cross_entropy_with_logits(preds["pulse_active_logit"][cidx], active_t, reduction="none") * active_m
+    ).sum() / active_m.sum().clamp(min=1.0)
+
+    # Break-span negative supervision: true >=3.5 s unmapped breaks have zero pulse attacks and zero rolls
+    break_m = ((active_t < 0.1).to(active_m.dtype)) * active_m
+    l_chart_break = torch.zeros((), device=active_m.device, dtype=active_m.dtype)
+    if float(break_m.sum().item()) >= 1.0:
+        zeros_200 = torch.zeros_like(active_t)
+        l_bp = (
+            F.binary_cross_entropy_with_logits(preds["pulse_attack_logit"][cidx], zeros_200, reduction="none") * break_m
+        ).sum() / break_m.sum().clamp(min=1.0)
+        break_400 = break_m.repeat_interleave(2, dim=1)
+        zeros_400 = torch.zeros_like(break_400)
+        l_br = (
+            F.binary_cross_entropy_with_logits(preds["roll_prob_400_logit"][cidx], zeros_400, reduction="none") * break_400
+        ).sum() / break_400.sum().clamp(min=1.0)
+        l_chart_break = 0.35 * l_bp + 0.25 * l_br
+
+    l_chart_disp, chart_disp_mae = _weighted_disperser_loss(
+        preds["disp_lag_s"][cidx], batch["disp_lag_s"][cidx], batch["disp_mask"][cidx]
+    )
+    total_chart = 0.90 * l_chart_marg + 0.35 * l_chart_active + l_chart_break + 24.0 * l_chart_disp
+    metrics = {"l_chart_marg": float(l_chart_marg.item()), "l_chart_disp": float(l_chart_disp.item())}
+    if chart_disp_mae > 0.0:
+        metrics["chart_disp_mae_ms"] = chart_disp_mae
+    return total_chart, metrics
+
+
+def compute_multitask_loss(
+    preds: dict[str, Tensor],
+    batch: dict[str, Tensor],
+) -> tuple[Tensor, dict[str, float]]:
+    """Compute unified multi-task loss for mixed GT, synthetic, and offset-marginalized chart batches."""
+    preds_f32 = {k: v.float() for k, v in preds.items()}
+    is_chart = batch["is_chart"] > 0.5
+    is_exact = ~is_chart
+    device = preds_f32["pulse_attack_logit"].device
+    metrics: dict[str, float] = {}
+    total = torch.zeros((), device=device, dtype=torch.float32)
+
+    if bool(is_exact.any().item()):
+        exact_loss, exact_metrics = _compute_exact_subset_loss(preds_f32, batch, is_exact)
+        total = total + exact_loss
+        metrics.update(exact_metrics)
+
+    if bool(is_chart.any().item()):
+        chart_loss, chart_metrics = _compute_chart_subset_loss(preds_f32, batch, is_chart)
+        total = total + chart_loss
+        metrics.update(chart_metrics)
+
+    metrics["loss"] = float(total.item())
+    return total, metrics
