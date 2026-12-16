@@ -22,6 +22,7 @@ from dataclasses import replace
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from types import ModuleType
@@ -58,6 +59,10 @@ from ensomi_model.rhythm_v2 import (
     shift_ir,
     validate_ir,
     verify_neural_train_split,
+)
+from ensomi_model.rhythm_v2.ir.canonicalize import (
+    _canonicalize_epoch_to_identity_gauge,
+    _restrict_epoch_keyframes,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -495,6 +500,224 @@ def test_bit_identical_parity_with_m042_across_all_11_gt_tracks(track_id: str, g
     keep_hi = min(int(v2_doc.durationUs), mid_us + 4_000_000)
     ref_kept = m042_ir.lock_keep_span(ref_doc, keep_lo, keep_hi, verified_layers=("beats", "micro"))
     v2_kept = lock_keep_span(v2_doc, keep_lo, keep_hi, verified_layers=("beats", "micro"))
-    assert v2_kept.to_dict() == ref_kept.to_dict()
+    assert render_grammar(v2_kept).to_dict() == m042_ir.render_grammar(ref_kept).to_dict()
+    assert _strip_sub_us_offsets_for_schema_parity(v2_kept.to_dict(), ref_kept.to_dict(), max_sub_diff=1e-8)
     inv = check_invariants(v2_doc, v2_kept, check_shift_us=17_321)
     assert inv["ok"], f"Keep/P8 invariant failed on GT '{track_id}': {inv['violations']}"
+
+
+def _strip_sub_us_offsets_for_schema_parity(
+    v2_dict: dict[str, Any],
+    ref_dict: dict[str, Any],
+    *,
+    max_sub_diff: float,
+) -> bool:
+    """Verify exact Keep-split document equality apart from M0.4.2 float64 boundary subUsOffset cancellation noise."""
+    v2_clean = json.loads(json.dumps(v2_dict))
+    ref_clean = json.loads(json.dumps(ref_dict))
+    for e_v2, e_ref in zip(v2_clean["l1Timeline"], ref_clean["l1Timeline"]):
+        if e_v2.get("kind") == "pulse_epoch" and e_ref.get("kind") == "pulse_epoch":
+            for k_v2, k_ref in zip(e_v2["keyframes"], e_ref["keyframes"]):
+                s_v2 = float(k_v2.pop("subUsOffset", 0.0))
+                s_ref = float(k_ref.pop("subUsOffset", 0.0))
+                assert abs(s_v2 - s_ref) <= max_sub_diff, f"subUsOffset diff {s_v2} vs {s_ref}"
+    return v2_clean == ref_clean
+
+
+def test_guardrail10_linear_boundary_half_integer_and_large_atus_splits() -> None:
+    """Guardrail #10: exact half-integer tie invariance and >300s multi-segment rational linear splits."""
+    # 1. Exact live :4181 phi_theta_v03 reproduction:
+    #    qRef=18 (atUs=5040730) -> qRef=36 (atUs=9176463) (dt=4135733, dq=18), split at qRef=30 -> qRef=27 == 7108597
+    ep_repro = L1PulseEpoch(
+        id="ep_repro",
+        rangeUs=(5_000_000, 9_500_000),
+        keyframes=[
+            L1BeatKeyframe(qRef=18, atUs=5_040_730, interpToNext="linear"),
+            L1BeatKeyframe(qRef=36, atUs=9_176_463, interpToNext="linear"),
+        ],
+        tailBeatSpanUs=229_763,
+    )
+    doc_repro = RhythmGrammarDocument(
+        durationUs=10_000_000,
+        sampleRateHz=44100,
+        l0Gauges={"ep_repro": L0EpochGauge(epochId="ep_repro")},
+        l1Timeline=[ep_repro],
+        l2MicroSpans=[
+            L2MicroSpan(
+                id="ms_repro",
+                epochId="ep_repro",
+                qStart=Rational(18, 1),
+                qEnd=Rational(36, 1),
+                divisions=[2, 3],
+            )
+        ],
+    )
+    assert validate_ir(doc_repro) == []
+    rend_repro = render_grammar(doc_repro)
+    beats_repro = {b.q: b.atUs for b in rend_repro.beats}
+    assert beats_repro[27] == 7_108_597
+
+    kfs_left = _restrict_epoch_keyframes(ep_repro, {}, 18, 30, freeze_slopes_and_locks=False)
+    kfs_right = _restrict_epoch_keyframes(ep_repro, {}, 30, 36, freeze_slopes_and_locks=False)
+    assert kfs_left[-1].qRef == 30
+    assert kfs_left[-1].atUs == 7_797_885
+    assert kfs_left[-1].subUsOffset == 1.0 / 3.0
+    assert kfs_right[0].atUs == 7_797_885
+    assert kfs_right[0].subUsOffset == 1.0 / 3.0
+
+    doc_split_30 = RhythmGrammarDocument(
+        durationUs=10_000_000,
+        sampleRateHz=44100,
+        l0Gauges={
+            "ep_left": L0EpochGauge(epochId="ep_left"),
+            "ep_right": L0EpochGauge(epochId="ep_right"),
+        },
+        l1Timeline=[
+            L1PulseEpoch(id="ep_left", rangeUs=(5_000_000, 7_900_000), keyframes=kfs_left, tailBeatSpanUs=229_763),
+            L1PulseEpoch(
+                id="ep_right",
+                rangeUs=(7_900_001, 9_500_000),
+                junctionFromPrev="phase_reset",
+                keyframes=_restrict_epoch_keyframes(ep_repro, {}, 31, 36, freeze_slopes_and_locks=False),
+                headBeatSpanUs=229_763,
+                tailBeatSpanUs=229_763,
+            ),
+        ],
+    )
+    assert validate_ir(doc_split_30) == []
+    rend_split_30 = render_grammar(doc_split_30)
+    beats_split_30 = {b.q: b.atUs for b in rend_split_30.beats}
+    assert beats_split_30[27] == 7_108_597
+    assert beats_split_30 == beats_repro
+
+    # Also verify lock_keep_span splitting across qRef=30 -> 31 preserves 0 us beat & micro invariance
+    kept_repro = lock_keep_span(doc_repro, 7_850_000, 9_300_000, verified_layers=("beats", "micro"))
+    assert isinstance(kept_repro, RhythmGrammarDocument)
+    rend_kept_repro = render_grammar(kept_repro)
+    assert [b.atUs for b in rend_kept_repro.beats] == [b.atUs for b in rend_repro.beats]
+    assert [(m.atUs, m.kind) for m in rend_kept_repro.microEvents] == [
+        (m.atUs, m.kind) for m in rend_repro.microEvents
+    ]
+    assert check_invariants(doc_repro, kept_repro, check_shift_us=17_321)["ok"]
+
+    # 2. Large-atUs (> 300 s: 310 s .. 346 s, odd dt=36_000_013) 4-way sequential rational splits
+    #    Old float64 subtraction drifted q=36 (half-integer midpoint) to 328_000_006 instead of 328_000_007.
+    ep_large = L1PulseEpoch(
+        id="ep_large",
+        rangeUs=(310_000_000, 347_000_000),
+        keyframes=[
+            L1BeatKeyframe(qRef=0, atUs=310_000_000, interpToNext="linear"),
+            L1BeatKeyframe(qRef=72, atUs=346_000_013, interpToNext="linear"),
+        ],
+        tailBeatSpanUs=500_000,
+    )
+    doc_large = RhythmGrammarDocument(
+        durationUs=350_000_000,
+        sampleRateHz=44100,
+        l0Gauges={"ep_large": L0EpochGauge(epochId="ep_large")},
+        l1Timeline=[ep_large],
+    )
+    orig_large_beats = {b.q: b.atUs for b in render_grammar(doc_large).beats}
+    assert len(orig_large_beats) == 73
+    assert orig_large_beats[36] == 328_000_007
+
+    # Sequential multi-split: [0, 72] -> [15, 72] -> [29, 72] -> [29, 53] (both endpoints fractional around q=36)
+    ep_15_72 = L1PulseEpoch(
+        id="ep_15_72",
+        rangeUs=(310_000_000, 347_000_000),
+        keyframes=_restrict_epoch_keyframes(ep_large, {}, 15, 72, freeze_slopes_and_locks=False),
+    )
+    ep_29_72 = L1PulseEpoch(
+        id="ep_29_72",
+        rangeUs=(310_000_000, 347_000_000),
+        keyframes=_restrict_epoch_keyframes(ep_15_72, {}, 29, 72, freeze_slopes_and_locks=False),
+    )
+    kfs_0_14 = _restrict_epoch_keyframes(ep_large, {}, 0, 14, freeze_slopes_and_locks=False)
+    kfs_15_28 = _restrict_epoch_keyframes(ep_15_72, {}, 15, 28, freeze_slopes_and_locks=False)
+    kfs_29_53 = _restrict_epoch_keyframes(ep_29_72, {}, 29, 53, freeze_slopes_and_locks=False)
+    kfs_54_72 = _restrict_epoch_keyframes(ep_29_72, {}, 54, 72, freeze_slopes_and_locks=False)
+
+    doc_4seg = RhythmGrammarDocument(
+        durationUs=350_000_000,
+        sampleRateHz=44100,
+        l0Gauges={f"s{i}": L0EpochGauge(epochId=f"s{i}") for i in range(4)},
+        l1Timeline=[
+            L1PulseEpoch(id="s0", rangeUs=(310_000_000, kfs_0_14[-1].atUs), keyframes=kfs_0_14),
+            L1PulseEpoch(
+                id="s1",
+                rangeUs=(kfs_0_14[-1].atUs + 1, kfs_15_28[-1].atUs),
+                junctionFromPrev="phase_reset",
+                keyframes=kfs_15_28,
+            ),
+            L1PulseEpoch(
+                id="s2",
+                rangeUs=(kfs_15_28[-1].atUs + 1, kfs_29_53[-1].atUs),
+                junctionFromPrev="phase_reset",
+                keyframes=kfs_29_53,
+            ),
+            L1PulseEpoch(
+                id="s3",
+                rangeUs=(kfs_29_53[-1].atUs + 1, 347_000_000),
+                junctionFromPrev="phase_reset",
+                keyframes=kfs_54_72,
+                tailBeatSpanUs=500_000,
+            ),
+        ],
+    )
+    assert validate_ir(doc_4seg) == []
+    rend_4seg = render_grammar(doc_4seg)
+    beats_4seg = {b.q: b.atUs for b in rend_4seg.beats}
+    assert beats_4seg[36] == 328_000_007
+    assert beats_4seg == orig_large_beats
+
+    # Non-identity L0 gauge canonicalization on >300s linear epoch shifted from repro
+    ep_shifted = L1PulseEpoch(
+        id="ep_g",
+        rangeUs=(305_000_000, 309_500_000),
+        keyframes=[
+            L1BeatKeyframe(qRef=9, atUs=305_040_730, interpToNext="linear"),
+            L1BeatKeyframe(qRef=18, atUs=309_176_463, interpToNext="linear"),
+        ],
+    )
+    g_2x = L0EpochGauge(epochId="ep_g", scaleNum=2, scaleDen=1)
+    doc_g_before = RhythmGrammarDocument(
+        durationUs=315_000_000,
+        sampleRateHz=44100,
+        l0Gauges={"ep_g": g_2x},
+        l1Timeline=[ep_shifted],
+    )
+    ep_g_can, g_can = _canonicalize_epoch_to_identity_gauge(ep_shifted, g_2x)
+    kfs_g_split = _restrict_epoch_keyframes(ep_g_can, {}, 18, 30, freeze_slopes_and_locks=False)
+    assert kfs_g_split[-1].subUsOffset == 1.0 / 3.0
+    doc_g_split = RhythmGrammarDocument(
+        durationUs=315_000_000,
+        sampleRateHz=44100,
+        l0Gauges={"ep_g": g_can},
+        l1Timeline=[L1PulseEpoch(id="ep_g", rangeUs=(305_000_000, 308_000_000), keyframes=kfs_g_split)],
+    )
+    assert {b.q: b.atUs for b in render_grammar(doc_g_split).beats}[27] == {
+        b.q: b.atUs for b in render_grammar(doc_g_before).beats
+    }[27] == 307_108_597
+
+    # Cross-language Py <-> TS ensomi renderGrammarDocument parity check on split documents
+    ensomi_entry = Path("/Users/l/ensomi/ensomi/src/index.ts")
+    node_bin = shutil.which("node")
+    if ensomi_entry.is_file() and node_bin is not None:
+        js = (
+            f'import {{ normalizeGrammarDocument, renderGrammarDocument }} from "{ensomi_entry.as_posix()}";\n'
+            "const payload = JSON.parse(process.argv[1]);\n"
+            "const out = payload.map((d) => renderGrammarDocument(normalizeGrammarDocument(d)).beats.map((b) => b.atUs));\n"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        docs_for_ts = [doc_split_30.to_dict(), kept_repro.to_dict(), doc_4seg.to_dict()]
+        res = subprocess.run(
+            [node_bin, "--input-type=module", "-e", js, json.dumps(docs_for_ts)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, f"Node ensomi parity check failed:\n{res.stderr}"
+        ts_beat_lists = json.loads(res.stdout)
+        assert ts_beat_lists[0] == [b.atUs for b in rend_split_30.beats]
+        assert ts_beat_lists[1] == [b.atUs for b in rend_kept_repro.beats]
+        assert ts_beat_lists[2] == [b.atUs for b in rend_4seg.beats]

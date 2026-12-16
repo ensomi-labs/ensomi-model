@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+from fractions import Fraction
 import math
 
 from .curve import _compute_epoch_pchip_params, _eval_epoch_ref_curve, _interval_dy_us, eval_hermite_deriv
@@ -73,6 +74,71 @@ def _reconcile_micro_span_to_reference(
                     existing_ov[qr] = ov_new
 
 
+_MAX_SUB_US_OFFSET = math.nextafter(1.0, 0.0) - 0.5
+
+
+def _sub_offset_to_fraction(sub_us: float) -> Fraction:
+    """Recover exact rational sub-us offset when IEEE-754 float64 round-trips losslessly."""
+    val = float(sub_us)
+    if val == 0.0:
+        return Fraction(0, 1)
+    cand = Fraction(val).limit_denominator()
+    return cand if float(cand) == val else Fraction(val)
+
+
+def _clamp_sub_us_offset(sub_off: float) -> float:
+    if sub_off > _MAX_SUB_US_OFFSET:
+        return _MAX_SUB_US_OFFSET
+    if sub_off < -0.5:
+        return -0.5
+    return 0.0 if sub_off == 0.0 else sub_off
+
+
+def _exact_linear_sub_us_offset(
+    epoch: L1PulseEpoch,
+    q_tilde: Rational,
+    rounded_off: int,
+) -> float | None:
+    """Compute exact subUsOffset relative to rounded_off on linear spans without float64 cancellation."""
+    kfs = epoch.keyframes
+    if not kfs:
+        return None
+    q_frac = Fraction(q_tilde.num, q_tilde.den)
+    if q_tilde.is_integer():
+        q_int = q_tilde.num
+        for kf in kfs:
+            if kf.qRef == q_int:
+                off = _sub_offset_to_fraction(kf.subUsOffset)
+                return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
+
+    if q_frac < kfs[0].qRef:
+        if epoch.headBeatSpanUs is None:
+            return None
+        kf0 = kfs[0]
+        off = _sub_offset_to_fraction(kf0.subUsOffset) + (q_frac - kf0.qRef) * int(epoch.headBeatSpanUs)
+        return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
+
+    if q_frac > kfs[-1].qRef:
+        if epoch.tailBeatSpanUs is None:
+            return None
+        kfl = kfs[-1]
+        off = _sub_offset_to_fraction(kfl.subUsOffset) + (q_frac - kfl.qRef) * int(epoch.tailBeatSpanUs)
+        return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
+
+    for idx in range(len(kfs) - 1):
+        kf0, kf1 = kfs[idx], kfs[idx + 1]
+        if kf0.qRef <= q_frac <= kf1.qRef:
+            if kf0.interpToNext != "linear":
+                return None
+            int_dt = int(kf1.atUs) - (int(kf0.atUs) + int(kf0.holdUs))
+            sub0 = _sub_offset_to_fraction(kf0.subUsOffset)
+            sub1 = _sub_offset_to_fraction(kf1.subUsOffset)
+            alpha = (q_frac - kf0.qRef) / (kf1.qRef - kf0.qRef)
+            off = sub0 + alpha * (Fraction(int_dt, 1) + (sub1 - sub0))
+            return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
+    return None
+
+
 def _evaluate_active_beats_on_gauge(
     epoch: L1PulseEpoch,
     gauge: L0EpochGauge,
@@ -91,10 +157,12 @@ def _evaluate_active_beats_on_gauge(
         if ev_res is None:
             continue
         anchor_int, off_float, drv = ev_res
-        at_us = anchor_int + _floor_half_up(off_float)
+        rounded_off = _floor_half_up(off_float)
+        at_us = anchor_int + rounded_off
         if not (epoch.rangeUs[0] <= at_us <= epoch.rangeUs[1]):
             continue
-        sub_off = float(off_float - float(_floor_half_up(off_float)))
+        exact_sub = _exact_linear_sub_us_offset(epoch, q_tilde_rat, rounded_off)
+        sub_off = exact_sub if exact_sub is not None else _clamp_sub_us_offset(float(off_float - float(rounded_off)))
         orig_kf = kf_by_qref.get(q_tilde_rat.num) if q_tilde_rat.is_integer() else None
         active_eval[q] = (at_us, sub_off, drv, orig_kf)
     return active_eval
@@ -246,11 +314,12 @@ def _canonicalize_epoch_to_identity_gauge(
         q_start_orig = max(float(valid_q0) - 1.0, qref_min * s_float + phi_float)
         ev_lead = _eval_epoch_ref_curve(epoch, pchip_params, (q_start_orig - phi_float) / s_float)
         if ev_lead is not None:
-            t_start_us = float(ev_lead[0]) + float(ev_lead[1])
-            t_first_us = float(new_kfs[0].atUs) + float(new_kfs[0].subUsOffset)
+            dt_lead_us = float(int(new_kfs[0].atUs) - int(ev_lead[0])) + (
+                float(new_kfs[0].subUsOffset) - float(ev_lead[1])
+            )
             dq_lead = float(valid_q0) - q_start_orig
             if dq_lead > 1e-6:
-                est_head = int(round((t_first_us - t_start_us) / dq_lead))
+                est_head = int(round(dt_lead_us / dq_lead))
                 head_us = max(MIN_UNFOLDED_PERIOD_US, min(MAX_UNFOLDED_PERIOD_US, est_head))
     elif head_us is not None:
         head_us = max(MIN_UNFOLDED_PERIOD_US, min(MAX_UNFOLDED_PERIOD_US, head_us))
@@ -316,13 +385,15 @@ def _restrict_epoch_keyframes(
         anchor_int, off_float, _ = ev
         rounded_off = _floor_half_up(off_float)
         host_k = _find_host_interval(q_val, q_val)
+        exact_sub = _exact_linear_sub_us_offset(orig_ep, Rational(q_val, 1), rounded_off)
+        sub_off = exact_sub if exact_sub is not None else _clamp_sub_us_offset(float(off_float - float(rounded_off)))
         kf_by_q[q_val] = L1BeatKeyframe(
             qRef=q_val,
             atUs=anchor_int + rounded_off,
             holdUs=0,
             interpToNext=orig_kfs[host_k].interpToNext,
             rampSkew=0.0,
-            subUsOffset=float(off_float - float(rounded_off)),
+            subUsOffset=sub_off,
             lockKind=lock_kind,
         )
 
