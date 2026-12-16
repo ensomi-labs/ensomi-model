@@ -3,9 +3,9 @@
 
 """PhiThetaNet (N1): Unfolded Multi-Resolution Dilated TCN + 2-Layer Local Conformer.
 
-Maps stereo 200 Hz (92-ch) and 400 Hz >2.5 kHz (24-ch) acoustic features 1-to-1 onto
-every head of the frozen `PhiEvidence` contract without BPM folding anywhere in the
-architecture or labels (~2.0M parameters, O(T) linear-time ONNX-exportable inference).
+Maps stereo 200 Hz (Features v2, 150-ch) and 400 Hz >2.5 kHz (24-ch) acoustic features 1-to-1
+onto every head of the frozen `PhiEvidence` contract without BPM folding anywhere in the
+architecture or labels (~2.3M parameters, O(T) linear-time ONNX-exportable inference).
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ class PhiThetaModelConfig:
     tcn_dilations_50: tuple[int, ...] = (1, 2, 4, 8, 16, 32)
     conformer_layers: int = 2
     conformer_heads: int = 4
-    conformer_window: int = 100  # 100 frames @ 50 Hz = 2.0 s local attention window
+    conformer_window: int = 256  # 256 frames @ 50 Hz = 5.12 s local attention window (>=4 beats @ 50 BPM)
     conformer_ffn_mult: int = 2
     conformer_conv_kernel: int = 15
     embed_dim_50: int = 32
@@ -62,6 +62,8 @@ class PhiThetaModelConfig:
         clean = dict(data)
         if "tcn_dilations_50" in clean:
             clean["tcn_dilations_50"] = tuple(int(d) for d in clean["tcn_dilations_50"])
+        clean.setdefault("in_dim_200", 92)
+        clean.setdefault("conformer_window", 100)
         clean.setdefault("down_kernel_200_to_50", 7)
         clean.setdefault("upsample_mode", "nearest")
         return cls(**clean)

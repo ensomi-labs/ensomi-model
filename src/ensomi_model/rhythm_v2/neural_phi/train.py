@@ -16,6 +16,7 @@ Mixes three verified data sources without any blind-holdout leakage:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import asdict, dataclass
 import json
@@ -37,6 +38,7 @@ from .chart_dataset import (
     load_holdout_exclusion_index,
     prepare_chart_chunk_cache,
     prepare_chart_train_val_pools,
+    sample_chart_batch_items,
 )
 from .features import FPS_50, extract_multirate_features
 from .gt_dataset import (
@@ -45,14 +47,14 @@ from .gt_dataset import (
     NEURAL_TRAIN_GT_TRACK_IDS,
     load_packed_train_gt_bundle,
     load_train_gt_tracks,
-    sample_gt_chunk_start_50,
-    slice_gt_chunk,
+    sample_gt_batch_items,
 )
 from .losses import accumulate_val_diagnostics, compute_multitask_loss, finalize_val_diagnostics
 from .model import PhiThetaModelConfig, PhiThetaNet
 from .synth_generator import SYNTH_REGIMES, generate_synthetic_clip
 
-SYNTH_REGIME_WEIGHTS: tuple[float, ...] = (0.13, 0.11, 0.11, 0.09, 0.07, 0.09, 0.04, 0.17, 0.19)
+# 12 regimes: disperser, strings, flute/gtr, jazz, ramps, rolls, negs, speech, orch/foley, soft-sweeps, low-glides, shimmer-breaks
+SYNTH_REGIME_WEIGHTS: tuple[float, ...] = (0.09, 0.08, 0.08, 0.07, 0.06, 0.08, 0.04, 0.12, 0.12, 0.08, 0.08, 0.10)
 
 
 @dataclass(frozen=True)
@@ -142,6 +144,10 @@ def _synth_bundle_to_sample(
         "tatum_mask": _fit_1d(clip.tatum_mask, t200_len),
         "pulse_active": _fit_1d(clip.pulse_active, t200_len),
         "pulse_active_mask": _fit_1d(clip.pulse_active_mask, t200_len),
+        "non_musical_break_mask": _fit_1d(
+            clip.non_musical_break_mask if clip.non_musical_break_mask is not None else (clip.pulse_active < 0.1).astype(np.float32),
+            t200_len,
+        ),
         "sigma_pcenter": _fit_1d(clip.sigma_pcenter, t200_len),
         "sigma_mask": _fit_1d(clip.sigma_mask, t200_len),
         "disp_lag_s": _fit_1d(clip.disp_lag_s, t200_len),
@@ -209,33 +215,22 @@ def _augment_feature_sample(sample: dict[str, np.ndarray], rng: np.random.Genera
     f200 = sample["feat_200"].astype(np.float32, copy=True)
     f400 = sample["feat_400"].astype(np.float32, copy=True)
 
-    # Mild additive Gaussian jitter
-    f200 += rng.normal(0.0, 0.04, f200.shape).astype(np.float32)
-    f400 += rng.normal(0.0, 0.04, f400.shape).astype(np.float32)
+    # Mild additive Gaussian jitter & gain scaling preserving Local-AGC & silence floor semantics
+    f200 += rng.normal(0.0, 0.035, f200.shape).astype(np.float32)
+    f400 += rng.normal(0.0, 0.035, f400.shape).astype(np.float32)
 
-    # Whole-song vs chunk dynamic-range invariance: random scale, mel level offset, and EQ tilt
-    scale = float(rng.uniform(0.55, 1.35))
+    scale = float(rng.uniform(0.75, 1.25))
     f200 *= scale
     f400 *= scale
-    if rng.random() < 0.65:
-        mel_offset = float(rng.uniform(-0.75, 0.55))
-        tilt = np.linspace(-1.0, 1.0, 80, dtype=np.float32) * float(rng.uniform(-0.35, 0.35))
+    if rng.random() < 0.55:
+        mel_offset = float(rng.uniform(-0.45, 0.45))
+        tilt = np.linspace(-1.0, 1.0, 80, dtype=np.float32) * float(rng.uniform(-0.30, 0.30))
         f200[:80, :] += (mel_offset + tilt)[:, None]
 
-    # Simulate loud chorus next to quiet acoustic/orchestral passage inside the same GroupNorm window
-    if rng.random() < 0.35 and f200.shape[1] >= 400:
-        split = int(rng.uniform(0.25, 0.75) * f200.shape[1])
-        split = max(4, min(f200.shape[1] - 4, (split // 4) * 4))
-        quiet_scale = float(rng.uniform(0.35, 0.80))
-        quiet_shift = float(rng.uniform(-1.25, -0.15))
-        if rng.random() < 0.5:
-            f200[:, :split] *= quiet_scale
-            f200[:80, :split] += quiet_shift
-            f400[:, : split * 2] *= quiet_scale
-        else:
-            f200[:, split:] *= quiet_scale
-            f200[:80, split:] += quiet_shift
-            f400[:, split * 2 :] *= quiet_scale
+    # Augment retained macro loudness channels (138: e_rel_global, 139: e_above_floor) so quiet active strips generalize
+    if f200.shape[0] >= 140 and rng.random() < 0.45:
+        f200[138, :] += float(rng.uniform(-0.50, 0.30))
+        f200[139, :] += float(rng.uniform(-0.35, 0.35))
 
     # Random mel band mask (up to 12 bins inside the 80 log-mel channels)
     if rng.random() < 0.50:
@@ -268,36 +263,47 @@ def _sample_mixed_batch(
     device: torch.device,
 ) -> dict[str, torch.Tensor]:
     items: list[dict[str, np.ndarray]] = []
-    t50_len = int(round(cfg.chunk_s * FPS_50))
+    pair_specs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
 
     n_gt = min(cfg.n_gt_per_batch, cfg.batch_size) if gt_tracks else 0
     n_chart = min(cfg.n_chart_per_batch, cfg.batch_size - n_gt) if chart_pool else 0
     n_synth = max(0, cfg.batch_size - n_gt - n_chart)
 
-    for _ in range(n_gt):
-        tr = gt_tracks[int(rng.integers(0, len(gt_tracks)))]
-        tempo_scale = float(rng.uniform(0.72, 1.28)) if (tr.variant != "disperser" and rng.random() < 0.50) else 1.0
-        src50_len = max(40, int(round(t50_len / tempo_scale)))
-        s50 = sample_gt_chunk_start_50(tr, src50_len, rng)
-        items.append(_augment_feature_sample(slice_gt_chunk(tr, s50, chunk_s=cfg.chunk_s, tempo_scale=tempo_scale), rng))
+    gt_items, gt_pairs = sample_gt_batch_items(gt_tracks, n_gt, cfg.chunk_s, rng, _augment_feature_sample)
+    items.extend(gt_items)
+    pair_specs.extend(gt_pairs)
 
-    for _ in range(n_chart):
-        raw = chart_pool[int(rng.integers(0, len(chart_pool)))]
-        items.append(_augment_feature_sample(raw, rng))
+    chart_off = len(items)
+    ch_items, ch_pairs = sample_chart_batch_items(chart_pool, n_chart, rng, _augment_feature_sample)
+    items.extend(ch_items)
+    pair_specs.extend((w + chart_off, c + chart_off, d, m) for w, c, d, m in ch_pairs)
 
     for _ in range(n_synth):
         raw = synth_pool[int(rng.integers(0, len(synth_pool)))]
         items.append(_augment_feature_sample(raw, rng))
 
-    keys = list(items[0].keys())
+    bsz = len(items)
+    t200_len = int(items[0]["disp_lag_s"].shape[0])
+    pair_clean_idx = np.full(bsz, -1, dtype=np.int64)
+    pair_delta_s = np.zeros((bsz, t200_len), dtype=np.float32)
+    pair_mask = np.zeros((bsz, t200_len), dtype=np.float32)
+    for w_i, c_i, d_arr, m_arr in pair_specs:
+        pair_clean_idx[w_i] = c_i
+        pair_delta_s[w_i] = d_arr
+        pair_mask[w_i] = m_arr
+
     batch: dict[str, torch.Tensor] = {}
     pin = device.type == "cuda"
-    for k in keys:
-        arr = np.stack([it[k] for it in items], axis=0)
-        tensor = torch.from_numpy(arr)
-        if pin:
-            tensor = tensor.pin_memory()
-        batch[k] = tensor.to(device=device, non_blocking=pin)
+    for k in items[0]:
+        tensor = torch.from_numpy(np.stack([it[k] for it in items], axis=0))
+        batch[k] = (tensor.pin_memory() if pin else tensor).to(device=device, non_blocking=pin)
+    for k, np_arr in (
+        ("disp_pair_clean_idx", pair_clean_idx),
+        ("disp_pair_delta_s", pair_delta_s),
+        ("disp_pair_mask", pair_mask),
+    ):
+        t_pair = torch.from_numpy(np_arr)
+        batch[k] = (t_pair.pin_memory() if pin else t_pair).to(device=device, non_blocking=pin)
     return batch
 
 
@@ -489,13 +495,82 @@ def _train_step(
     return step_m
 
 
+ValProbeCallback = Callable[[PhiThetaNet, list[CachedGTTrack], torch.device, int, dict[str, float]], dict[str, float] | None]
+
+
+@torch.no_grad()
+def _evaluate_gt_mask_diagnostics(
+    model: PhiThetaNet,
+    gt_tracks: list[CachedGTTrack],
+    device: torch.device,
+    *,
+    window_frames: int = 3200,
+) -> dict[str, float]:
+    """Generic mask-driven Guardrail #9 diagnostics over GT tracks (break, quiet/soft beats, disperser)."""
+    if not gt_tracks:
+        return {}
+    was_training = model.training
+    model.eval()
+    win = max(200, (int(window_frames) // 4) * 4)
+    sums: dict[str, float] = {}
+    counts: dict[str, float] = {}
+
+    def _acc(key: str, vals: torch.Tensor) -> None:
+        if vals.numel() > 0:
+            sums[key] = sums.get(key, 0.0) + float(vals.sum().item())
+            counts[key] = counts.get(key, 0.0) + float(vals.numel())
+
+    try:
+        for tr in gt_tracks:
+            t_len = (int(tr.feat_200.shape[1]) // 4) * 4
+            has_macro = tr.feat_200.shape[0] >= 140
+            for i0 in range(0, t_len, win):
+                i1 = min(t_len, i0 + win)
+                if i1 - i0 < 200:
+                    continue
+                x200 = torch.from_numpy(np.ascontiguousarray(tr.feat_200[None, :, i0:i1], dtype=np.float32)).to(device)
+                x400 = torch.from_numpy(np.ascontiguousarray(tr.feat_400[None, :, i0 * 2 : i1 * 2], dtype=np.float32)).to(device)
+                preds = model(x200, x400)
+                p_act = torch.sigmoid(preds["pulse_active_logit"][0].float())
+                p_pa = torch.sigmoid(preds["pulse_attack_logit"][0].float())
+                p_disp = preds["disp_lag_s"][0].float()
+                act_t = torch.from_numpy(tr.pulse_active[i0:i1]).to(device)
+                pa_pk = (torch.from_numpy(tr.pulse_attack[i0:i1]).to(device) >= 0.85) & (torch.from_numpy(tr.pulse_attack_mask[i0:i1]).to(device) > 0.5)
+                sig_t = torch.from_numpy(tr.sigma_pcenter[i0:i1]).to(device)
+                if tr.variant == "clean":
+                    brk_m, active_m = act_t < 0.1, act_t > 0.5
+                    _acc("gt_brk_act_mean", p_act[brk_m])
+                    _acc("gt_brk_fpr_052", (p_act[brk_m] >= 0.52).float())
+                    _acc("gt_active_act_mean", p_act[active_m])
+                    _acc("gt_clean_disp_ms", p_disp[active_m] * 1000.0)
+                    soft_m = active_m & (sig_t >= 0.018)
+                    _acc("gt_soft_act_mean", p_act[soft_m])
+                    _acc("gt_soft_pk_mean", p_pa[soft_m & pa_pk])
+                    _acc("gt_sharp_pk_mean", p_pa[active_m & (sig_t < 0.018) & pa_pk])
+                    if has_macro:
+                        quiet_m = active_m & (torch.from_numpy(tr.feat_200[138, i0:i1].astype(np.float32, copy=False)).to(device) <= -0.8)
+                        _acc("gt_quiet_act_mean", p_act[quiet_m])
+                        _acc("gt_quiet_pk_mean", p_pa[quiet_m & pa_pk])
+                if tr.disp_mask is not None and tr.disp_lag_s is not None:
+                    d_t = torch.from_numpy(tr.disp_lag_s[i0:i1]).to(device)
+                    d_pos = (torch.from_numpy(tr.disp_mask[i0:i1]).to(device) > 0.5) & (d_t > 0.005)
+                    _acc("gt_disp_mae_ms", (p_disp[d_pos] - d_t[d_pos]).abs() * 1000.0)
+    finally:
+        if was_training:
+            model.train()
+    return {k: sums[k] / counts[k] for k in sums if counts.get(k, 0.0) > 0.0}
+
+
 def _run_validation_step(
     model: PhiThetaNet,
     val_synth_pool: list[dict[str, np.ndarray]],
     val_chart_pool: list[dict[str, np.ndarray]],
+    gt_tracks: list[CachedGTTrack],
     device: torch.device,
     batch_size: int,
     step: int,
+    *,
+    val_probe_callback: ValProbeCallback | None = None,
 ) -> tuple[float, dict[str, float]]:
     val_m = _evaluate_validation_pool(model, val_synth_pool, device, batch_size=batch_size, collect_diag=True)
     val_loss = float(val_m.get("loss", float("inf")))
@@ -505,14 +580,33 @@ def _run_validation_step(
         val_m["val_chart_disp_mae_ms"] = float(val_cm.get("chart_disp_mae_ms", 0.0))
         val_loss = val_loss + 0.5 * val_m["val_chart_loss"]
         val_m["combined_loss"] = val_loss
+    if gt_tracks:
+        val_m.update(_evaluate_gt_mask_diagnostics(model, gt_tracks, device))
+    probe_extra: dict[str, float] = {}
+    if val_probe_callback is not None:
+        was_training = model.training
+        model.eval()
+        try:
+            with torch.no_grad():
+                cb_out = val_probe_callback(model, gt_tracks, device, step, dict(val_m))
+        finally:
+            if was_training:
+                model.train()
+        if cb_out:
+            probe_extra = {str(k): float(v) for k, v in cb_out.items()}
+            val_m.update(probe_extra)
     print(
         f"  [val @ step {step}] val_loss={val_loss:.4f} pulse={val_m.get('l_pulse', 0.0):.4f} "
-        f"brk_p85={val_m.get('brk_act_p85', 0.0):.3f} brk_fpr={val_m.get('brk_fpr_052', 0.0):.3f} "
-        f"soft_act={val_m.get('soft_act_mean', 0.0):.3f} soft_pk={val_m.get('soft_pk_mean', 0.0):.3f}/"
-        f"{val_m.get('soft_bg_p95', 0.0):.3f} sharp_pk={val_m.get('sharp_pk_mean', 0.0):.3f} "
-        f"disp_ms={val_m.get('disp_mae_ms', 0.0):.1f} chart={val_m.get('val_chart_loss', 0.0):.4f}",
+        f"cons={val_m.get('l_cons', 0.0):.3f} brk_fpr={val_m.get('brk_fpr_052', 0.0):.4f} "
+        f"gt_brk_fpr={val_m.get('gt_brk_fpr_052', 0.0):.4f} gt_quiet_act={val_m.get('gt_quiet_act_mean', 0.0):.3f} "
+        f"soft_pk={val_m.get('soft_pk_mean', 0.0):.3f} sharp_pk={val_m.get('sharp_pk_mean', 0.0):.3f} "
+        f"int_r={val_m.get('sharp_int_ratio', 0.0):.2f}/{val_m.get('soft_int_ratio', 0.0):.2f} "
+        f"acc_r={val_m.get('ah_int_ratio', 0.0):.2f}/{val_m.get('as_int_ratio', 0.0):.2f} "
+        f"disp_ms={val_m.get('disp_mae_ms', 0.0):.1f} gt_disp_ms={val_m.get('gt_disp_mae_ms', 0.0):.1f}",
         flush=True,
     )
+    if probe_extra:
+        print(f"  [probe @ step {step}] " + " ".join(f"{k}={v:.4f}" for k, v in sorted(probe_extra.items())), flush=True)
     return val_loss, val_m
 
 
@@ -532,6 +626,8 @@ def _maybe_warm_start(model: PhiThetaNet, init_ckpt: str | None, device: torch.d
 def run_training(
     cfg: TrainConfig,
     model_cfg: PhiThetaModelConfig | None = None,
+    *,
+    val_probe_callback: ValProbeCallback | None = None,
 ) -> dict[str, Any]:
     """Execute full multi-task N1 Phi_theta training with strict blind-holdout guards."""
     assert_not_holdout(GT_TRAIN_TRACK_IDS)
@@ -572,7 +668,9 @@ def run_training(
     last_ckpt = out_dir / f"{cfg.ckpt_prefix}_last.pt"
     history: list[dict[str, Any]] = []
     if warm_src_step is not None and val_synth_pool:
-        _, init_val_m = _run_validation_step(model, val_synth_pool, val_chart_pool, device, cfg.batch_size, step=0)
+        _, init_val_m = _run_validation_step(
+            model, val_synth_pool, val_chart_pool, gt_tracks, device, cfg.batch_size, 0, val_probe_callback=val_probe_callback
+        )
         history.append({"step": 0, "val": {k: round(v, 5) for k, v in init_val_m.items()}})
     best_val = float("inf")
     t_train_start = time.perf_counter()
@@ -598,7 +696,9 @@ def run_training(
             )
 
         if step % cfg.eval_every == 0 or step == cfg.max_steps:
-            val_loss, val_m = _run_validation_step(model, val_synth_pool, val_chart_pool, device, cfg.batch_size, step)
+            val_loss, val_m = _run_validation_step(
+                model, val_synth_pool, val_chart_pool, gt_tracks, device, cfg.batch_size, step, val_probe_callback=val_probe_callback
+            )
             history.append({"step": step, "val": {k: round(v, 5) for k, v in val_m.items()}})
             if val_loss < best_val:
                 best_val = val_loss
@@ -673,35 +773,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cfg = TrainConfig(
-        out_dir=args.out_dir,
-        cache_dir=args.cache_dir,
-        device=args.device,
-        max_steps=args.max_steps,
-        batch_size=args.batch_size,
-        lr=args.lr,
-        chunk_s=args.chunk_s,
-        synth_clips=args.synth_clips,
-        chart_chunks=args.chart_chunks,
-        val_synth_clips=args.val_synth_clips,
-        val_chart_chunks=args.val_chart_chunks,
-        n_gt_per_batch=args.n_gt_per_batch,
-        n_chart_per_batch=args.n_chart_per_batch,
-        gt_pack_path=args.gt_pack,
-        chart_roots=tuple(args.chart_roots) if args.chart_roots else (),
-        exclusions_json=args.exclusions_json,
-        hpss_prob=args.hpss_prob,
-        disperser_prob=args.disperser_prob,
-        prep_workers=args.prep_workers,
-        drive_ckpt_dir=args.drive_ckpt_dir,
-        rclone_ckpt_dest=args.rclone_ckpt_dest,
-        sync_every=args.sync_every,
-        ckpt_prefix=args.ckpt_prefix,
-        init_ckpt=args.init_ckpt,
-        eval_every=args.eval_every,
-        log_every=args.log_every,
-        seed=args.seed,
-        use_gt_tracks=not args.no_gt,
-        use_chart_corpus=not args.no_charts,
+        out_dir=args.out_dir, cache_dir=args.cache_dir, device=args.device, max_steps=args.max_steps,
+        batch_size=args.batch_size, lr=args.lr, chunk_s=args.chunk_s, synth_clips=args.synth_clips,
+        chart_chunks=args.chart_chunks, val_synth_clips=args.val_synth_clips, val_chart_chunks=args.val_chart_chunks,
+        n_gt_per_batch=args.n_gt_per_batch, n_chart_per_batch=args.n_chart_per_batch, gt_pack_path=args.gt_pack,
+        chart_roots=tuple(args.chart_roots) if args.chart_roots else (), exclusions_json=args.exclusions_json,
+        hpss_prob=args.hpss_prob, disperser_prob=args.disperser_prob, prep_workers=args.prep_workers,
+        drive_ckpt_dir=args.drive_ckpt_dir, rclone_ckpt_dest=args.rclone_ckpt_dest, sync_every=args.sync_every,
+        ckpt_prefix=args.ckpt_prefix, init_ckpt=args.init_ckpt, eval_every=args.eval_every,
+        log_every=args.log_every, seed=args.seed, use_gt_tracks=not args.no_gt, use_chart_corpus=not args.no_charts,
     )
     summary = run_training(cfg)
     print(f"DONE: best_val_loss={summary['best_val_loss']:.5f}, ckpt={summary['best_ckpt']}")

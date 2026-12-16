@@ -23,14 +23,15 @@ from .base import (
     gaussian_peak_to_hz_gain,
 )
 from .export_onnx import load_phi_theta_checkpoint
-from .features import FPS_200, FPS_400, FPS_ENV_2K, extract_multirate_features
+from .features import FEAT_DIM_200, FEAT_DIM_200_V1, FPS_200, FPS_400, FPS_ENV_2K, extract_multirate_features
 from .model import OUTPUT_HEAD_NAMES, PhiThetaModelConfig, PhiThetaNet
 
 _PULSE_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_PULSE_SIGMA_FRAMES_200, FPS_200)
 _ACCENT_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_ACCENT_SIGMA_FRAMES_200, FPS_200)
 _TATUM_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_TATUM_SIGMA_FRAMES_200, FPS_200)
 _ROLL_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_ROLL_SIGMA_FRAMES_400, FPS_400)
-_SILENCE_ENV_WINDOW_S = 0.050  # 50 ms local peak RMS window (>2 cycles down to 40 Hz)
+_SILENCE_ENV_WINDOW_S = 0.050  # 50 ms local peak RMS window (>2 cycles down to 40 Hz) for onset impulses
+_PULSE_ACTIVE_SILENCE_WINDOW_S = 0.600  # 600 ms macro silence window prevents chopping pulse_active between dry hits
 
 
 def _sigmoid_np(x: np.ndarray) -> np.ndarray:
@@ -53,11 +54,13 @@ def _active_envelope_gate(
     env_2khz: np.ndarray,
     start_s: float,
     target_times: np.ndarray,
+    *,
+    window_s: float = _SILENCE_ENV_WINDOW_S,
 ) -> np.ndarray:
     """Return {0.0, 1.0} float32 mask suppressing pure digital silence below DIGITAL_SILENCE_RMS_FLOOR."""
     if env_2khz.size == 0:
         return np.zeros(len(target_times), dtype=np.float32)
-    win_frames = max(1, min(int(env_2khz.size), int(round(_SILENCE_ENV_WINDOW_S * FPS_ENV_2K)) | 1))
+    win_frames = max(1, min(int(env_2khz.size), int(round(window_s * FPS_ENV_2K)) | 1))
     local_peak = maximum_filter1d(env_2khz.astype(np.float32, copy=False), size=win_frames, mode="nearest")
     if local_peak.size == 1:
         active = np.full(len(target_times), float(local_peak[0]) > DIGITAL_SILENCE_RMS_FLOOR)
@@ -121,6 +124,28 @@ class NeuralPhiExtractorV1:
                 self._torch_model = load_phi_theta_checkpoint(path, device=str(self._device))
         else:
             self._torch_model = PhiThetaNet(PhiThetaModelConfig()).to(self._device).eval()
+
+        self._feature_version = self._detect_feature_version()
+
+    def _detect_feature_version(self) -> str:
+        """Auto-select 'v1' (92-ch) vs 'v2' (150-ch) from loaded ONNX/PyTorch input dimension."""
+        expected_dim: int | None = None
+        if self._ort_session is not None:
+            inputs = self._ort_session.get_inputs()
+            if inputs and len(inputs[0].shape) >= 2 and isinstance(inputs[0].shape[1], int):
+                expected_dim = int(inputs[0].shape[1])
+        elif self._torch_model is not None:
+            cfg = getattr(self._torch_model, "config", None)
+            if cfg is not None and hasattr(cfg, "in_dim_200"):
+                expected_dim = int(cfg.in_dim_200)
+        if expected_dim == FEAT_DIM_200_V1:
+            return "v1"
+        if expected_dim is None or expected_dim == FEAT_DIM_200:
+            return "v2"
+        raise ValueError(
+            f"Unsupported PhiThetaNet feat_200 channel dim {expected_dim}; "
+            f"expected {FEAT_DIM_200_V1} (v1) or {FEAT_DIM_200} (v2)"
+        )
 
     def _run_chunk(self, f200: np.ndarray, f400: np.ndarray) -> dict[str, np.ndarray]:
         x200 = np.ascontiguousarray(f200[None, :, :], dtype=np.float32)
@@ -211,7 +236,13 @@ class NeuralPhiExtractorV1:
         start_s: float = 0.0,
     ) -> PhiEvidence:
         """Run one-time whole-song N1 inference and return a validated frozen PhiEvidence bundle."""
-        feats = extract_multirate_features(audio_pcm, sr, start_s=start_s, include_alignment_caches=True)
+        feats = extract_multirate_features(
+            audio_pcm,
+            sr,
+            start_s=start_s,
+            include_alignment_caches=True,
+            feature_version=self._feature_version,
+        )
         raw = self._infer_full_sequence(feats.feat_200, feats.feat_400)
 
         sim = raw["sim_embed_50"]
@@ -219,6 +250,9 @@ class NeuralPhiExtractorV1:
         sim_unit = (sim / np.maximum(sim_norm, 1e-6)).astype(np.float32)
 
         gate_200 = _active_envelope_gate(feats.env_2khz, feats.start_s, feats.times_200)
+        gate_200_macro = _active_envelope_gate(
+            feats.env_2khz, feats.start_s, feats.times_200, window_s=_PULSE_ACTIVE_SILENCE_WINDOW_S
+        )
         gate_400 = _active_envelope_gate(feats.env_2khz, feats.start_s, feats.times_400)
         gate_50 = _active_envelope_gate(feats.env_2khz, feats.start_s, feats.times_50)
         roll_span_prob_400 = (_sigmoid_np(raw["roll_prob_400_logit"]) * gate_400).astype(np.float32)
@@ -232,7 +266,7 @@ class NeuralPhiExtractorV1:
             accent_heavy=_to_poisson_rate_hz(raw["accent_heavy_logit"], _ACCENT_HZ_GAIN, gate_200),
             accent_sec=_to_poisson_rate_hz(raw["accent_sec_logit"], _ACCENT_HZ_GAIN, gate_200),
             tatum_fine=_to_poisson_rate_hz(raw["tatum_fine_logit"], _TATUM_HZ_GAIN, gate_200),
-            pulse_active=np.clip(_sigmoid_np(raw["pulse_active_logit"]) * gate_200, 0.0, 1.0).astype(np.float32),
+            pulse_active=np.clip(_sigmoid_np(raw["pulse_active_logit"]) * gate_200_macro, 0.0, 1.0).astype(np.float32),
             sigma_pcenter=np.clip(raw["sigma_pcenter"], 0.005, 0.045).astype(np.float32),
             disp_lag_s=np.maximum(0.0, raw["disp_lag_s"]).astype(np.float32),
             times_400=feats.times_400,

@@ -331,6 +331,48 @@ class L1BeatKeyframe:
 
 
 @dataclass
+class EpochBoundaryBridgeSpan:
+    """Optional 1-qRef-unit boundary spline preserving curved mid-beat subdivisions across splits."""
+
+    dyUs: float
+    interp: str = "linear"
+    rampSkew: float = 0.0
+    startSlopeUsPerBeat: float | None = None
+    endSlopeUsPerBeat: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "dyUs": float(self.dyUs),
+            "interp": str(self.interp),
+        }
+        if abs(float(self.rampSkew)) > 0.0:
+            out["rampSkew"] = float(self.rampSkew)
+        if self.startSlopeUsPerBeat is not None:
+            out["startSlopeUsPerBeat"] = float(self.startSlopeUsPerBeat)
+        if self.endSlopeUsPerBeat is not None:
+            out["endSlopeUsPerBeat"] = float(self.endSlopeUsPerBeat)
+        return out
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any] | EpochBoundaryBridgeSpan | None) -> EpochBoundaryBridgeSpan | None:
+        if d is None:
+            return None
+        if isinstance(d, EpochBoundaryBridgeSpan):
+            return copy.deepcopy(d)
+        if not isinstance(d, dict):
+            raise IRValidationError(f"EpochBoundaryBridgeSpan must be dict or null, got {d!r}")
+        s0 = d.get("startSlopeUsPerBeat")
+        s1 = d.get("endSlopeUsPerBeat")
+        return cls(
+            dyUs=float(d["dyUs"]),
+            interp=str(d.get("interp", "linear")),
+            rampSkew=float(d.get("rampSkew", 0.0)),
+            startSlopeUsPerBeat=float(s0) if s0 is not None else None,
+            endSlopeUsPerBeat=float(s1) if s1 is not None else None,
+        )
+
+
+@dataclass
 class L1PulseEpoch:
     id: str
     rangeUs: tuple[int, int]
@@ -339,6 +381,8 @@ class L1PulseEpoch:
     junctionFromPrev: str = "song_start"
     tailBeatSpanUs: int | None = None
     headBeatSpanUs: int | None = None
+    headBridgeSpan: EpochBoundaryBridgeSpan | None = None
+    tailBridgeSpan: EpochBoundaryBridgeSpan | None = None
     lockedByKeepSpanId: str | None = None
     label: str | None = None
     kind: Literal["pulse_epoch"] = "pulse_epoch"
@@ -347,6 +391,8 @@ class L1PulseEpoch:
     def __post_init__(self) -> None:
         self.rangeUs = (int(self.rangeUs[0]), int(self.rangeUs[1]))
         self.keyframes = [L1BeatKeyframe.from_dict(kf) for kf in self.keyframes]
+        self.headBridgeSpan = EpochBoundaryBridgeSpan.from_dict(self.headBridgeSpan)
+        self.tailBridgeSpan = EpochBoundaryBridgeSpan.from_dict(self.tailBridgeSpan)
         self.label = _normalize_label_field(self.label, f"pulse_epoch '{self.id}'.label")
 
     def to_dict(self) -> dict[str, Any]:
@@ -361,6 +407,10 @@ class L1PulseEpoch:
         }
         if self.headBeatSpanUs is not None:
             out["headBeatSpanUs"] = int(self.headBeatSpanUs)
+        if self.headBridgeSpan is not None:
+            out["headBridgeSpan"] = self.headBridgeSpan.to_dict()
+        if self.tailBridgeSpan is not None:
+            out["tailBridgeSpan"] = self.tailBridgeSpan.to_dict()
         if self.lockedByKeepSpanId is not None:
             out["lockedByKeepSpanId"] = str(self.lockedByKeepSpanId)
         if self.label is not None:
@@ -382,6 +432,8 @@ class L1PulseEpoch:
             keyframes=[L1BeatKeyframe.from_dict(k) for k in d.get("keyframes", [])],
             tailBeatSpanUs=int(d["tailBeatSpanUs"]) if d.get("tailBeatSpanUs") is not None else None,
             headBeatSpanUs=int(d["headBeatSpanUs"]) if d.get("headBeatSpanUs") is not None else None,
+            headBridgeSpan=EpochBoundaryBridgeSpan.from_dict(d.get("headBridgeSpan")),
+            tailBridgeSpan=EpochBoundaryBridgeSpan.from_dict(d.get("tailBridgeSpan")),
             lockedByKeepSpanId=str(d["lockedByKeepSpanId"]) if d.get("lockedByKeepSpanId") is not None else None,
             label=_normalize_label_field(d.get("label"), f"pulse_epoch '{d.get('id')}'.label"),
             _invalid_beat_overrides=d.get("beatOverrides"),

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .curve import _interval_dy_us
+from .curve import _compute_epoch_pchip_params, _interval_dy_us, exact_hermite_deriv_bounds
 from .render import _render_grammar_unchecked
 from .serialization import RenderedBeat, RenderedGrammar, RhythmGrammarDocument
 from .types import (
@@ -22,6 +22,7 @@ from .types import (
     VALID_STEP_ROLES,
     VALID_VALIDITIES,
     VALID_VERIFIED_LAYERS,
+    EpochBoundaryBridgeSpan,
     GroupingSpec,
     IRValidationError,
     L0EpochGauge,
@@ -146,14 +147,73 @@ def _validate_epoch_keyframes(
     return kf_active_qs
 
 
-def _validate_epoch_intervals(el: L1PulseEpoch, s_float: float, errors: list[str]) -> None:
+def _validate_bridge_span(
+    epoch_id: str,
+    field_name: str,
+    bridge: EpochBoundaryBridgeSpan | None,
+    s_float: float,
+    errors: list[str],
+) -> None:
+    if bridge is None:
+        return
+    if bridge.interp not in VALID_INTERPS:
+        errors.append(f"pulse_epoch '{epoch_id}'.{field_name}.interp invalid: {bridge.interp!r}")
+        return
+    if not _is_num(bridge.dyUs) or float(bridge.dyUs) <= 0.0:
+        errors.append(f"pulse_epoch '{epoch_id}'.{field_name}.dyUs={bridge.dyUs!r} must be positive finite number")
+        return
+    dy = float(bridge.dyUs)
+    mean_p = dy / s_float
+    if not (MIN_UNFOLDED_PERIOD_US - 15.0 <= mean_p <= MAX_UNFOLDED_PERIOD_US + 15.0):
+        errors.append(
+            f"pulse_epoch '{epoch_id}'.{field_name} mean active period {mean_p:.1f} us outside unfolded bounds "
+            f"[{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]"
+        )
+    if bridge.interp == "quad_ramp":
+        if not _is_num(bridge.rampSkew) or abs(float(bridge.rampSkew)) >= 1.0:
+            errors.append(f"pulse_epoch '{epoch_id}'.{field_name}.rampSkew={bridge.rampSkew} must satisfy |skew| < 1")
+        elif (1.0 - abs(float(bridge.rampSkew))) * mean_p < 100_000.0:
+            errors.append(
+                f"pulse_epoch '{epoch_id}'.{field_name} quad_ramp skew={bridge.rampSkew} causes near-singular endpoint period"
+            )
+        if bridge.startSlopeUsPerBeat is not None or bridge.endSlopeUsPerBeat is not None:
+            errors.append(f"pulse_epoch '{epoch_id}'.{field_name} slope set on non-pchip bridge span")
+    elif bridge.interp == "linear":
+        if bridge.startSlopeUsPerBeat is not None or bridge.endSlopeUsPerBeat is not None:
+            errors.append(f"pulse_epoch '{epoch_id}'.{field_name} slope set on non-pchip bridge span")
+    else:
+        if bridge.startSlopeUsPerBeat is not None and not _is_num(bridge.startSlopeUsPerBeat):
+            errors.append(f"pulse_epoch '{epoch_id}'.{field_name}.startSlopeUsPerBeat must be finite")
+            return
+        if bridge.endSlopeUsPerBeat is not None and not _is_num(bridge.endSlopeUsPerBeat):
+            errors.append(f"pulse_epoch '{epoch_id}'.{field_name}.endSlopeUsPerBeat must be finite")
+            return
+        m0 = float(bridge.startSlopeUsPerBeat) if bridge.startSlopeUsPerBeat is not None else dy
+        m1 = float(bridge.endSlopeUsPerBeat) if bridge.endSlopeUsPerBeat is not None else dy
+        min_d, max_d = exact_hermite_deriv_bounds(dy, 1.0, m0, m1)
+        min_eff, max_eff = min_d / s_float, max_d / s_float
+        if min_eff < MIN_UNFOLDED_PERIOD_US - 15.0 or max_eff > MAX_UNFOLDED_PERIOD_US + 15.0:
+            errors.append(
+                f"pulse_epoch '{epoch_id}'.{field_name} instantaneous period [{min_eff:.1f}, {max_eff:.1f}] us "
+                f"outside unfolded bounds [{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]"
+            )
+
+
+def _validate_epoch_intervals(
+    el: L1PulseEpoch,
+    s_float: float,
+    locked_spans: list[tuple[int, int]],
+    errors: list[str],
+) -> None:
     kfs = el.keyframes
+    can_eval_pchip = True
     for k_idx in range(len(kfs) - 1):
         kf0, kf1 = kfs[k_idx], kfs[k_idx + 1]
         dy = _interval_dy_us(kf0, kf1)
         dq = float(kf1.qRef - kf0.qRef)
-        if dy <= 0.0:
+        if dq <= 0.0 or dy <= 0.0:
             errors.append(f"pulse_epoch '{el.id}' interval [{kf0.qRef}, {kf1.qRef}] non-positive active dy={dy:.3f} us")
+            can_eval_pchip = False
             continue
         delta = dy / dq
         mean_active_period = delta / s_float
@@ -176,11 +236,26 @@ def _validate_epoch_intervals(el: L1PulseEpoch, s_float: float, errors: list[str
             if slope_val is not None:
                 if kf0.interpToNext != "pchip":
                     errors.append(f"pulse_epoch '{el.id}' keyframes[{k_idx}].{slope_name} set on non-pchip interval")
-                elif not _is_num(slope_val) or float(slope_val) < 0.0 or float(slope_val) > 3.0 * delta + 1e-5:
-                    errors.append(
-                        f"pulse_epoch '{el.id}' keyframes[{k_idx}].{slope_name}={slope_val} violates "
-                        f"Fritsch-Carlson monotonicity bound [0, 3*delta={3.0 * delta:.3f}]"
-                    )
+                elif not _is_num(slope_val):
+                    errors.append(f"pulse_epoch '{el.id}' keyframes[{k_idx}].{slope_name}={slope_val!r} must be finite")
+                    can_eval_pchip = False
+
+    if not can_eval_pchip or not any(kf.interpToNext == "pchip" for kf in kfs[:-1]):
+        return
+
+    pchip_params = _compute_epoch_pchip_params(kfs, locked_spans)
+    for k_idx in range(len(kfs) - 1):
+        if kfs[k_idx].interpToNext != "pchip" or k_idx not in pchip_params:
+            continue
+        dy_p, dq_p, m0, m1 = pchip_params[k_idx]
+        min_d, max_d = exact_hermite_deriv_bounds(dy_p, dq_p, m0, m1)
+        min_eff, max_eff = min_d / s_float, max_d / s_float
+        if min_eff < MIN_UNFOLDED_PERIOD_US - 15.0 or max_eff > MAX_UNFOLDED_PERIOD_US + 15.0:
+            errors.append(
+                f"pulse_epoch '{el.id}' interval [{kfs[k_idx].qRef}, {kfs[k_idx + 1].qRef}] instantaneous period "
+                f"[{min_eff:.1f}, {max_eff:.1f}] us outside unfolded bounds "
+                f"[{MIN_UNFOLDED_PERIOD_US}, {MAX_UNFOLDED_PERIOD_US}]"
+            )
 
 
 def _validate_pulse_epoch_header(
@@ -218,6 +293,8 @@ def _validate_pulse_epoch_header(
                 )
     if el.headBeatSpanUs is not None and el.headBeatSpanUs <= 0:
         errors.append(f"pulse_epoch '{el.id}' headBeatSpanUs={el.headBeatSpanUs} must be > 0")
+    _validate_bridge_span(el.id, "headBridgeSpan", el.headBridgeSpan, s_float, errors)
+    _validate_bridge_span(el.id, "tailBridgeSpan", el.tailBridgeSpan, s_float, errors)
     return max(prev_cursor, hi)
 
 
@@ -231,6 +308,7 @@ def _validate_l1_timeline(
     keyframe_active_qs_by_epoch: dict[str, set[Rational]] = {}
     prev_cursor = 0
 
+    locked_spans = [kl.rangeUs for kl in doc.l3HardLocks.keepLocks if kl.stage in VALID_STAGES]
     for idx, el in enumerate(doc.l1Timeline):
         if not el.id:
             errors.append(f"l1Timeline[{idx}] empty id")
@@ -269,7 +347,7 @@ def _validate_l1_timeline(
                 errors.append(f"pulse_epoch '{el.id}' with 1 keyframe requires non-null tailBeatSpanUs")
             gauge = doc.gauge_for(el.id)
             keyframe_active_qs_by_epoch[el.id] = _validate_epoch_keyframes(el, gauge, errors)
-            _validate_epoch_intervals(el, gauge.scale_float, errors)
+            _validate_epoch_intervals(el, gauge.scale_float, locked_spans, errors)
 
     return pulse_epochs_by_id, keyframe_active_qs_by_epoch
 

@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from .curve import eval_hermite_deriv, eval_hermite_offset, pchip_slopes, swing_warp
+from .curve import eval_hermite_deriv, eval_hermite_offset, exact_hermite_deriv_bounds, pchip_slopes, swing_warp
 from .invariants import check_invariants
 from .locks import lock_keep_span
 from .render import render_grammar, render_grammar_smooth
@@ -38,6 +38,7 @@ from .types import (
     VALID_STEP_ROLES,
     VALID_VALIDITIES,
     VALID_VERIFIED_LAYERS,
+    EpochBoundaryBridgeSpan,
     GroupingSpec,
     IRValidationError,
     L0EpochGauge,
@@ -72,6 +73,7 @@ __all__ = [
     "ActiveKernelDoors",
     "AltReadingSummary",
     "CueSnapLock",
+    "EpochBoundaryBridgeSpan",
     "FreePinLock",
     "GroupingSpec",
     "IRValidationError",
@@ -99,6 +101,7 @@ __all__ = [
     "check_invariants",
     "eval_hermite_deriv",
     "eval_hermite_offset",
+    "exact_hermite_deriv_bounds",
     "lock_keep_span",
     "pchip_slopes",
     "render_grammar",

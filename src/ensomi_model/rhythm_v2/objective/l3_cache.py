@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
+from typing import Any
+import weakref
 
 import numpy as np
 
@@ -204,6 +207,7 @@ class ScopeAcousticCache:
     ts_200: np.ndarray
     dt_200: float
     y_200: np.ndarray
+    sigma_200: np.ndarray
     s_peak_l1: np.ndarray
     base_med_l1: float
     ts_400: np.ndarray
@@ -215,14 +219,99 @@ class ScopeAcousticCache:
     fps_200: float
 
 
-_SCOPE_CACHE: dict[tuple[int, int, float, int, int], ScopeAcousticCache] = {}
+_SCOPE_CACHE: dict[tuple[int, ...], tuple[weakref.ReferenceType[PhiEvidence], tuple[float, ...], ScopeAcousticCache]] = {}
+
+# Localized Gaussian matched-filter width ratio (sigma_k = alpha * sigma_pcenter)
+# preserves tempo/width invariance without wide flat-boxcar contrast collapse.
+_MATCHED_GAUSS_ALPHA: float = 0.80
+
+
+def _compute_sigma_matched_l1_peak(
+    y_200: np.ndarray,
+    sigma_200: np.ndarray,
+    dt_200: float,
+) -> tuple[np.ndarray, float]:
+    """Compute tempo- and width-invariant L1 beat quality via localized Gaussian matched readout."""
+    raw_l1 = np.maximum(y_200[0], 0.75 * np.maximum(y_200[1], y_200[2]))
+    n = raw_l1.shape[0]
+    if n < 2:
+        return np.zeros(n, dtype=np.float64), 0.0
+
+    sig_finite = np.nan_to_num(np.asarray(sigma_200, dtype=np.float64), nan=0.014, posinf=0.045, neginf=0.006)
+    if sig_finite.shape != (n,):
+        sig_finite = np.full(n, 0.014, dtype=np.float64)
+    sig_clamped = np.clip(sig_finite, 0.006, 0.045)
+    dt_safe = max(float(dt_200), 1e-4)
+    sig_k = np.maximum(_MATCHED_GAUSS_ALPHA * sig_clamped, max(0.9 * dt_safe, 0.0045))
+    max_r = min(22, max(2, int(math.ceil(2.6 * float(np.max(sig_k)) / dt_safe))))
+
+    # O(n) symmetric Gaussian-weighted local readout (zero 2D gather allocation, zero flat boxcar)
+    mass = raw_l1.copy()
+    inv_2sigk2 = -0.5 / (sig_k * sig_k)
+    for k in range(1, max_r + 1):
+        dt_k2 = (float(k) * dt_safe) ** 2
+        w_k = np.exp(dt_k2 * inv_2sigk2)
+        mass[k:] += raw_l1[:-k] * w_k[k:]
+        mass[:-k] += raw_l1[k:] * w_k[:-k]
+    # Exact analytical peak-mass restoration sqrt(1 + (sigma / sigma_k)^2) for unit-area Gaussian events
+    mass *= dt_safe * np.sqrt(1.0 + (sig_clamped / sig_k) ** 2)
+
+    # Normalize by local peak height (p85 of +-75 ms maxima), eliminating BPM duty-cycle & 1/sigma bias
+    loc_max = _sliding_max_1d(mass, 31)
+    pks = mass[(mass >= loc_max - 1e-9) & (mass > 0.12)]
+    scale = max(float(np.percentile(pks, 85)), 0.25) if pks.size >= 3 else max(float(np.max(mass)), 0.25)
+    s_l1 = np.clip(mass / scale, 0.0, 1.25)
+    return s_l1, float(np.median(s_l1))
+
+
+def _safe_scalar(arr: Any, idx: int, default: float = 0.0) -> float:
+    if arr is None:
+        return default
+    a = np.asarray(arr)
+    if a.size == 0:
+        return default
+    v = float(a[idx])
+    return v if math.isfinite(v) else default
+
+
+def _phi_cache_fingerprint(phi: PhiEvidence) -> tuple[float, ...]:
+    pa = phi.pulse_attack
+    sig = phi.sigma_pcenter
+    act = phi.pulse_active
+    return (
+        _safe_scalar(phi.times_200, 0),
+        _safe_scalar(pa, 0),
+        _safe_scalar(pa, pa.size // 2 if pa is not None and pa.size else 0),
+        _safe_scalar(pa, -1),
+        _safe_scalar(sig, 0, 0.014),
+        _safe_scalar(sig, -1, 0.014),
+        _safe_scalar(act, act.size // 2 if act is not None and act.size else 0),
+    )
 
 
 def get_scope_cache(phi: PhiEvidence, lo_us: int, hi_us: int) -> ScopeAcousticCache:
-    key = (id(phi.times_200), int(phi.times_200.shape[0]), float(phi.times_200[0]), int(lo_us), int(hi_us))
+    key = (
+        id(phi),
+        id(phi.times_200),
+        id(phi.pulse_attack),
+        id(phi.accent_heavy),
+        id(phi.accent_sec),
+        id(phi.tatum_fine),
+        id(phi.sigma_pcenter),
+        id(phi.pulse_active),
+        id(phi.hf_roll_density),
+        id(phi.sim_embed_50),
+        int(phi.times_200.shape[0]),
+        int(lo_us),
+        int(hi_us),
+    )
+    fp = _phi_cache_fingerprint(phi)
     cached = _SCOPE_CACHE.get(key)
     if cached is not None:
-        return cached
+        phi_ref, cached_fp, cached_entry = cached
+        if phi_ref() is phi and cached_fp == fp:
+            return cached_entry
+        _SCOPE_CACHE.pop(key, None)
 
     lo_s, hi_s = lo_us * 1e-6, hi_us * 1e-6
     m200 = (phi.times_200 >= lo_s) & (phi.times_200 <= hi_s)
@@ -232,12 +321,19 @@ def get_scope_cache(phi: PhiEvidence, lo_us: int, hi_us: int) -> ScopeAcousticCa
         y_200 = np.vstack(
             [phi.pulse_attack[m200], phi.accent_heavy[m200], phi.accent_sec[m200], phi.tatum_fine[m200]]
         ).astype(np.float64)
-        raw_l1 = np.maximum(y_200[0], 0.75 * np.maximum(y_200[1], y_200[2]))
-        s_l1 = np.clip(raw_l1 / max(float(np.percentile(raw_l1, 96)), 1.0), 0.0, 1.25)
-        s_peak = _sliding_max_1d(s_l1, 7)
-        base_med = float(np.median(s_peak))
+        raw_sig = phi.sigma_pcenter
+        if raw_sig is not None and np.asarray(raw_sig).shape == phi.times_200.shape:
+            sigma_200 = np.clip(
+                np.nan_to_num(np.asarray(raw_sig, dtype=np.float64)[m200], nan=0.014, posinf=0.045, neginf=0.005),
+                0.005,
+                0.045,
+            )
+        else:
+            sigma_200 = np.full(ts_200.shape[0], 0.014, dtype=np.float64)
+        s_peak, base_med = _compute_sigma_matched_l1_peak(y_200, sigma_200, dt_200)
     else:
         y_200 = np.zeros((4, 0), dtype=np.float64)
+        sigma_200 = np.zeros(0, dtype=np.float64)
         s_peak = np.zeros(0, dtype=np.float64)
         base_med = 0.0
 
@@ -251,6 +347,7 @@ def get_scope_cache(phi: PhiEvidence, lo_us: int, hi_us: int) -> ScopeAcousticCa
         ts_200=ts_200,
         dt_200=dt_200,
         y_200=y_200,
+        sigma_200=sigma_200,
         s_peak_l1=s_peak,
         base_med_l1=base_med,
         ts_400=ts_400,
@@ -263,5 +360,5 @@ def get_scope_cache(phi: PhiEvidence, lo_us: int, hi_us: int) -> ScopeAcousticCa
     )
     if len(_SCOPE_CACHE) >= 12:
         _SCOPE_CACHE.pop(next(iter(_SCOPE_CACHE)))
-    _SCOPE_CACHE[key] = entry
+    _SCOPE_CACHE[key] = (weakref.ref(phi), fp, entry)
     return entry

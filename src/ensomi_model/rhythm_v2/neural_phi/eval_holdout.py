@@ -535,6 +535,28 @@ def _eval_one_synth_clip(
             acc["orch_p0_pr"].append(
                 average_precision_np(clip.pulse_attack[: len(base["phi0_pulse"])], base["phi0_pulse"][: len(clip.pulse_attack)])
             )
+    elif regime == "quiet_foreground_soft_sweeps":
+        acc["soft_sweep_n1_pr"].append(average_precision_np(clip.pulse_attack, phi.pulse_attack[: len(clip.pulse_attack)]))
+        if base is not None:
+            acc["soft_sweep_p0_pr"].append(
+                average_precision_np(clip.pulse_attack[: len(base["phi0_pulse"])], base["phi0_pulse"][: len(clip.pulse_attack)])
+            )
+    elif regime == "pure_lowband_pitch_glides":
+        acc["low_glide_n1_pr"].append(average_precision_np(clip.tatum_fine, phi.tatum_fine[: len(clip.tatum_fine)]))
+        if float(np.max(clip.disp_lag_s)) > 0.01:
+            act = clip.pulse_active > 0.5
+            err = float(np.mean(np.abs(phi.disp_lag_s[: len(act)][act] - clip.disp_lag_s[act]))) * 1000.0
+            acc["disp_errs_ms"].append(err)
+        if base is not None:
+            acc["low_glide_p0_pr"].append(
+                average_precision_np(clip.tatum_fine[: len(base["phi0_tatum"])], base["phi0_tatum"][: len(clip.tatum_fine)])
+            )
+    elif regime == "granular_shimmer_ambient_breaks":
+        brk = clip.pulse_active < 0.1
+        if bool(np.any(brk)):
+            pa_brk = phi.pulse_active[: len(brk)][brk]
+            acc["shimmer_brk_act_n1"].append(float(np.mean(pa_brk)))
+            acc["shimmer_brk_fpr_n1"].append(float(np.mean(pa_brk >= 0.52)))
 
 
 def evaluate_unseen_synthetic_suite(
@@ -561,6 +583,12 @@ def evaluate_unseen_synthetic_suite(
         "orch_n1_pr": [],
         "orch_p0_pr": [],
         "orch_act_n1": [],
+        "soft_sweep_n1_pr": [],
+        "soft_sweep_p0_pr": [],
+        "low_glide_n1_pr": [],
+        "low_glide_p0_pr": [],
+        "shimmer_brk_act_n1": [],
+        "shimmer_brk_fpr_n1": [],
     }
     for r_i, regime in enumerate(SYNTH_REGIMES):
         for k in range(clips_per_regime):
@@ -585,6 +613,12 @@ def evaluate_unseen_synthetic_suite(
         "weak_transient_orch_foley_pr_auc_n1": round(float(np.nanmean(acc["orch_n1_pr"])), 4) if acc["orch_n1_pr"] else None,
         "weak_transient_orch_foley_pr_auc_phi0": round(float(np.nanmean(acc["orch_p0_pr"])), 4) if acc["orch_p0_pr"] else None,
         "weak_transient_orch_foley_pulse_active_n1": round(float(np.mean(acc["orch_act_n1"])), 4) if acc["orch_act_n1"] else None,
+        "quiet_soft_sweep_pr_auc_n1": round(float(np.nanmean(acc["soft_sweep_n1_pr"])), 4) if acc["soft_sweep_n1_pr"] else None,
+        "quiet_soft_sweep_pr_auc_phi0": round(float(np.nanmean(acc["soft_sweep_p0_pr"])), 4) if acc["soft_sweep_p0_pr"] else None,
+        "pure_lowband_glide_pr_auc_n1": round(float(np.nanmean(acc["low_glide_n1_pr"])), 4) if acc["low_glide_n1_pr"] else None,
+        "pure_lowband_glide_pr_auc_phi0": round(float(np.nanmean(acc["low_glide_p0_pr"])), 4) if acc["low_glide_p0_pr"] else None,
+        "shimmer_ambient_break_mean_pulse_active_n1": round(float(np.mean(acc["shimmer_brk_act_n1"])), 4) if acc["shimmer_brk_act_n1"] else None,
+        "shimmer_ambient_break_fpr_052_n1": round(float(np.mean(acc["shimmer_brk_fpr_n1"])), 4) if acc["shimmer_brk_fpr_n1"] else None,
     }
 
 

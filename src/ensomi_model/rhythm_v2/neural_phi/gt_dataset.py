@@ -29,7 +29,7 @@ from .base import (
     TARGET_TATUM_SIGMA_FRAMES_200,
     verify_neural_train_split,
 )
-from .features import FPS_50, FPS_200, FPS_400, TARGET_SR, extract_multirate_features, load_audio_segment
+from .features import FEAT_DIM_200, FPS_50, FPS_200, FPS_400, TARGET_SR, extract_multirate_features, load_audio_segment
 from .synth_dsp import apply_disperser_stereo, hpss_harmonic_residual
 from .synth_generator import splat_gaussian_events
 
@@ -482,7 +482,9 @@ def pack_train_gt_features(
         )
 
     manifest = {
-        "schema": "ensomi.rhythm_v2.gt_train_feature_pack.v2",
+        "schema": "ensomi.rhythm_v2.gt_train_feature_pack.v3",
+        "feature_version": "v2",
+        "feat_dim_200": FEAT_DIM_200,
         "quantized_int8": True,
         "tracks": manifest_tracks,
     }
@@ -520,8 +522,9 @@ def load_packed_train_gt_bundle(pack_path: Path) -> list[CachedGTTrack]:
                 if v_name.startswith("hpss")
                 else base_sigma.copy()
             )
+            # Supervise disp_lag_s ONLY on synthetic Disperser augmentations (NEVER zero-poison real clean tracks!)
             disp_arr = (pulse_active * np.float32(disp_val)).astype(np.float32)
-            disp_m = pulse_active.copy() if v_name in ("clean", "disperser") else np.zeros_like(pulse_active)
+            disp_m = pulse_active.copy() if v_name == "disperser" else np.zeros_like(pulse_active)
             tracks.append(
                 CachedGTTrack(
                     track_id=tid,
@@ -615,6 +618,7 @@ def slice_gt_chunk(
         if abs(scale - 1.0) <= 0.08
         else np.zeros(t400_len, dtype=np.float32)
     )
+    pulse_act_chunk = _pad_or_resample_1d(track.pulse_active, s200, src200_len, t200_len)
     return {
         "feat_200": _pad_or_resample_2d(track.feat_200, s200, src200_len, t200_len),
         "feat_400": _pad_or_resample_2d(track.feat_400, s400, src400_len, t400_len),
@@ -625,8 +629,9 @@ def slice_gt_chunk(
         "accent_mask": np.ones(t200_len, dtype=np.float32),
         "tatum_fine": _pad_or_resample_1d(track.tatum_fine, s200, src200_len, t200_len),
         "tatum_mask": np.ones(t200_len, dtype=np.float32),
-        "pulse_active": _pad_or_resample_1d(track.pulse_active, s200, src200_len, t200_len),
+        "pulse_active": pulse_act_chunk,
         "pulse_active_mask": np.ones(t200_len, dtype=np.float32),
+        "non_musical_break_mask": (pulse_act_chunk < 0.1).astype(np.float32),
         "sigma_pcenter": _pad_or_resample_1d(track.sigma_pcenter, s200, src200_len, t200_len, fill=0.015),
         "sigma_mask": np.ones(t200_len, dtype=np.float32),
         "disp_lag_s": disp_lag,
@@ -679,3 +684,47 @@ def sample_gt_chunk_start_50(
             return int(max(0, min(max_s50, anchor - offset)))
 
     return int(rng.integers(0, max_s50 + 1))
+
+
+def sample_gt_batch_items(
+    gt_tracks: list[CachedGTTrack],
+    n_gt: int,
+    chunk_s: float,
+    rng: np.random.Generator,
+    augment_fn: Any,
+) -> tuple[list[dict[str, np.ndarray]], list[tuple[int, int, np.ndarray, np.ndarray]]]:
+    """Sample `n_gt` GT chunks, pairing Disperser variants with their exact matched clean twins for delta loss."""
+    items: list[dict[str, np.ndarray]] = []
+    pairs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    if n_gt <= 0 or not gt_tracks:
+        return items, pairs
+
+    t50_len = int(round(chunk_s * FPS_50))
+    clean_by_id = {t.track_id: t for t in gt_tracks if t.variant == "clean"}
+    non_disp = [t for t in gt_tracks if t.variant != "disperser"]
+
+    while len(items) < n_gt:
+        rem = n_gt - len(items)
+        pool = gt_tracks if rem >= 2 else (non_disp if non_disp else gt_tracks)
+        tr = pool[int(rng.integers(0, len(pool)))]
+        if tr.variant == "disperser" and rem >= 2 and tr.track_id in clean_by_id:
+            s50 = sample_gt_chunk_start_50(tr, t50_len, rng)
+            clean_raw = slice_gt_chunk(clean_by_id[tr.track_id], s50, chunk_s=chunk_s, tempo_scale=1.0)
+            wet_raw = slice_gt_chunk(tr, s50, chunk_s=chunk_s, tempo_scale=1.0)
+            delta_s = wet_raw["disp_lag_s"].copy()
+            pair_mask = wet_raw["disp_mask"].copy()
+            # Supervise paired real Disperser strictly via delta loss (zero unpaired real-domain positive bias)
+            wet_raw["disp_mask"] = np.zeros_like(wet_raw["disp_mask"])
+            aug_seed = int(rng.integers(0, 2**31 - 1))
+            idx_c = len(items)
+            items.append(augment_fn(clean_raw, np.random.default_rng(aug_seed)))
+            items.append(augment_fn(wet_raw, np.random.default_rng(aug_seed)))
+            pairs.append((idx_c + 1, idx_c, delta_s, pair_mask))
+            continue
+
+        tempo_scale = float(rng.uniform(0.72, 1.28)) if (tr.variant != "disperser" and rng.random() < 0.50) else 1.0
+        src50_len = max(40, int(round(t50_len / tempo_scale)))
+        s50 = sample_gt_chunk_start_50(tr, src50_len, rng)
+        raw = slice_gt_chunk(tr, s50, chunk_s=chunk_s, tempo_scale=tempo_scale)
+        items.append(augment_fn(raw, rng))
+    return items, pairs

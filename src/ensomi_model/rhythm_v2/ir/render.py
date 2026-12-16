@@ -59,12 +59,10 @@ def _active_q_bounds(
 ) -> tuple[int, int]:
     qref_min = el.keyframes[0].qRef
     qref_max = el.keyframes[-1].qRef
-    qref_lo_eff = (float(qref_min) - 1.0 + 1e-7) if el.headBeatSpanUs is not None else float(qref_min)
-    qref_hi_eff = (
-        (float(qref_max) + 1.0 - 1e-7)
-        if (el.tailBeatSpanUs is not None and phi_rat != Rational(0, 1))
-        else float(qref_max)
-    )
+    has_head = el.headBeatSpanUs is not None or el.headBridgeSpan is not None
+    has_tail = el.tailBeatSpanUs is not None or el.tailBridgeSpan is not None
+    qref_lo_eff = (float(qref_min) - 1.0 + 1e-7) if has_head else float(qref_min)
+    qref_hi_eff = (float(qref_max) + 1.0 - 1e-7) if (has_tail and phi_rat != Rational(0, 1)) else float(qref_max)
     q_act_lo = int(math.ceil(qref_lo_eff * s_float + phi_float - 1e-9))
     q_act_hi = int(math.floor(qref_hi_eff * s_float + phi_float + 1e-9))
     return q_act_lo, q_act_hi

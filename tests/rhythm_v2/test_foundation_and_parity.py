@@ -500,10 +500,49 @@ def test_bit_identical_parity_with_m042_across_all_11_gt_tracks(track_id: str, g
     keep_hi = min(int(v2_doc.durationUs), mid_us + 4_000_000)
     ref_kept = m042_ir.lock_keep_span(ref_doc, keep_lo, keep_hi, verified_layers=("beats", "micro"))
     v2_kept = lock_keep_span(v2_doc, keep_lo, keep_hi, verified_layers=("beats", "micro"))
-    assert render_grammar(v2_kept).to_dict() == m042_ir.render_grammar(ref_kept).to_dict()
-    assert _strip_sub_us_offsets_for_schema_parity(v2_kept.to_dict(), ref_kept.to_dict(), max_sub_diff=1e-8)
+    ref_kept_rend = m042_ir.render_grammar(ref_kept)
+    v2_kept_rend = render_grammar(v2_kept)
+
+    # Guardrail #10 absolute invariance: lock_keep_span must preserve ALL beats, microEvents, and breaks of v2_doc
+    assert [(b.atUs, b.holdUs, b.downbeat) for b in v2_kept_rend.beats] == [
+        (b.atUs, b.holdUs, b.downbeat) for b in v2_rend.beats
+    ]
+    assert [
+        (m.atUs, m.kind, m.division, m.groupStep, m.role, m.accentWeight) for m in v2_kept_rend.microEvents
+    ] == [
+        (m.atUs, m.kind, m.division, m.groupStep, m.role, m.accentWeight) for m in v2_rend.microEvents
+    ]
+    assert _merge_contiguous_ranges(v2_kept_rend.breakRangesUs) == _merge_contiguous_ranges(v2_rend.breakRangesUs)
+
+    # Sealed M0.4.2 dropped 1 real unlocked tail `group_head` behind a spurious BreakSpan on b01 & take_rishu (B2 bug).
+    # Enforce full M0.4.2 parity on all 9/11 non-bugged tracks and exact in-keep + full-beat parity on b01 & take_rishu.
+    m042_dropped_tail_micro = len(ref_kept_rend.microEvents) < len(ref_rend.microEvents)
+    if m042_dropped_tail_micro:
+        assert track_id in {"b01", "take_rishu"}, f"Unexpected M0.4.2 micro drop on '{track_id}'"
+        assert [b.atUs for b in v2_kept_rend.beats] == [b.atUs for b in ref_kept_rend.beats]
+        assert [(b.atUs, b.kind) for b in v2_kept_rend.beats if keep_lo <= b.atUs <= keep_hi] == [
+            (b.atUs, b.kind) for b in ref_kept_rend.beats if keep_lo <= b.atUs <= keep_hi
+        ]
+        assert [(m.atUs, m.kind) for m in v2_kept_rend.microEvents if keep_lo <= m.atUs <= keep_hi] == [
+            (m.atUs, m.kind) for m in ref_kept_rend.microEvents if keep_lo <= m.atUs <= keep_hi
+        ]
+    else:
+        assert v2_kept_rend.to_dict() == ref_kept_rend.to_dict()
+        assert _strip_sub_us_offsets_for_schema_parity(v2_kept.to_dict(), ref_kept.to_dict(), max_sub_diff=1e-8)
+
     inv = check_invariants(v2_doc, v2_kept, check_shift_us=17_321)
     assert inv["ok"], f"Keep/P8 invariant failed on GT '{track_id}': {inv['violations']}"
+
+
+def _merge_contiguous_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Coalesce adjacent/touching `[a, b]` + `[b, c]` break spans so split Keep breaks compare by interval union."""
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted((int(lo), int(hi)) for lo, hi in ranges):
+        if merged and a <= merged[-1][1] + 1:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return merged
 
 
 def _strip_sub_us_offsets_for_schema_parity(

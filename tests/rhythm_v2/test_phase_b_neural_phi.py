@@ -51,6 +51,7 @@ from ensomi_model.rhythm_v2.neural_phi.eval_holdout import (
     pick_peaks_1d,
     roc_auc_np,
 )
+from ensomi_model.rhythm_v2.neural_phi.features import FEAT_DIM_200, FEAT_DIM_400
 from ensomi_model.rhythm_v2.neural_phi.gt_dataset import (
     NEURAL_TRAIN_GT_TRACK_IDS,
     CachedGTTrack,
@@ -112,8 +113,8 @@ def test_multirate_features_zero_drift_and_alignment() -> None:
     feats = extract_multirate_features(pcm, sr, start_s=2.5, include_alignment_caches=True)
 
     assert feats.sr == 44100
-    assert feats.feat_200.shape[0] == 92
-    assert feats.feat_400.shape[0] == 24
+    assert feats.feat_200.shape[0] == FEAT_DIM_200
+    assert feats.feat_400.shape[0] == FEAT_DIM_400
     assert feats.feat_400.shape[1] == feats.feat_200.shape[1] * 2
     assert len(feats.times_200) == feats.feat_200.shape[1]
     assert len(feats.times_400) == feats.feat_400.shape[1]
@@ -538,7 +539,7 @@ def test_extractor_edge_durations_chunking_and_non_negativity() -> None:
 
 def test_v03_regimes_ten_gt_split_sampling_and_warm_start_16s(tmp_path: Path) -> None:
     """Guardrail #6/#10: verify v0.3 regimes, 10-GT split isolation, balanced sampling, losses, and 16s warm-start."""
-    assert len(SYNTH_REGIMES) == 9
+    assert len(SYNTH_REGIMES) >= 9
     assert len(NEURAL_TRAIN_GT_TRACK_IDS) == 10
     assert NEURAL_TRAIN_GT_TRACK_IDS.isdisjoint(GT_HOLDOUT_TRACK_IDS)
     assert "botanica_hangpicture" not in NEURAL_TRAIN_GT_TRACK_IDS
@@ -653,7 +654,7 @@ def test_v03_regimes_ten_gt_split_sampling_and_warm_start_16s(tmp_path: Path) ->
     t400_b = 800
     t50_b = 100
     net = PhiThetaNet(PhiThetaModelConfig())
-    preds = net(torch.randn(2, 92, t200_b), torch.randn(2, 24, t400_b))
+    preds = net(torch.randn(2, FEAT_DIM_200, t200_b), torch.randn(2, FEAT_DIM_400, t400_b))
     fake_act = torch.ones(2, t200_b)
     fake_act[0, :200] = 0.0
     fake_batch = {

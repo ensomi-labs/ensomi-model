@@ -312,16 +312,25 @@ def _build_chart_sample_dict(
     hpss_prob: float,
     disperser_prob: float,
     feat_dtype: Any,
+    force_mode: str | None = None,
+    pair_id: int = -1,
+    pair_role: int = 0,
 ) -> tuple[str, dict[str, np.ndarray]]:
-    u = float(rng.random())
     aug_mode = "clean"
     disp_lag_val = 0.0
-    if u < hpss_prob:
+    if force_mode is not None:
+        aug_mode = force_mode
+    else:
+        u = float(rng.random())
+        if u < hpss_prob:
+            aug_mode = "hpss"
+        elif u < hpss_prob + disperser_prob:
+            aug_mode = "disperser"
+
+    if aug_mode == "hpss":
         stereo = hpss_harmonic_residual(stereo, sr, rng, soft_reverb=None)
-        aug_mode = "hpss"
-    elif u < hpss_prob + disperser_prob:
+    elif aug_mode == "disperser":
         stereo, disp_lag_val = apply_disperser_stereo(stereo, sr, rng, min_lag_ms=20.0, max_lag_ms=110.0)
-        aug_mode = "disperser"
 
     feats = extract_multirate_features(stereo, sr, start_s=0.0, include_alignment_caches=False)
     t50_len = int(round(chunk_s * FPS_50))
@@ -340,16 +349,14 @@ def _build_chart_sample_dict(
     for i in range(len(local_notes) - 1):
         a, b = float(local_notes[i]), float(local_notes[i + 1])
         gap = b - a
+        # Only mark actively charted spans (gap <= 1.8 s); NEVER label unverified osu! gaps as breaks
         if gap <= 1.8:
             in_span = (times_200 >= a) & (times_200 <= b)
             pulse_active[in_span] = 1.0
             pulse_active_mask[in_span] = 1.0
-        elif gap >= 3.5:
-            in_gap = (times_200 >= a + 0.4) & (times_200 <= b - 0.4)
-            pulse_active[in_gap] = 0.0
-            pulse_active_mask[in_gap] = 1.0
 
-    disp_mask = (pulse_active * pulse_active_mask) if aug_mode in ("clean", "disperser") else np.zeros(t200_len, dtype=np.float32)
+    # Supervise disp_lag_s ONLY when synthetic Disperser augmentation is applied (fix clean-chart poisoning!)
+    disp_mask = (pulse_active * pulse_active_mask) if aug_mode == "disperser" else np.zeros(t200_len, dtype=np.float32)
     disp_lag = (pulse_active * np.float32(disp_lag_val)).astype(np.float32)
 
     sample = {
@@ -364,6 +371,7 @@ def _build_chart_sample_dict(
         "tatum_mask": np.ones(t200_len, dtype=np.float32),
         "pulse_active": pulse_active,
         "pulse_active_mask": pulse_active_mask,
+        "non_musical_break_mask": np.zeros(t200_len, dtype=np.float32),
         "sigma_pcenter": np.full(t200_len, 0.024 if aug_mode == "hpss" else 0.014, dtype=np.float32),
         "sigma_mask": np.zeros(t200_len, dtype=np.float32),
         "disp_lag_s": disp_lag,
@@ -376,6 +384,8 @@ def _build_chart_sample_dict(
         "bar_index_50": np.full(t50_len, -1, dtype=np.int64),
         "bar_mask_50": np.zeros(t50_len, dtype=np.float32),
         "is_chart": np.float32(1.0),
+        "disp_pair_id": np.int64(pair_id),
+        "disp_pair_role": np.int64(pair_role),
     }
     return aug_mode, sample
 
@@ -399,8 +409,9 @@ def extract_chart_chunk(
         hpss_prob=hpss_prob,
         disperser_prob=disperser_prob,
         feat_dtype=feat_dtype,
+        pair_id=-1,
     )
-    return None if res is None else res[1]
+    return None if not res else res[-1][1]
 
 
 def _extract_chart_chunk_with_mode(
@@ -412,7 +423,8 @@ def _extract_chart_chunk_with_mode(
     hpss_prob: float,
     disperser_prob: float,
     feat_dtype: Any,
-) -> tuple[str, dict[str, np.ndarray]] | None:
+    pair_id: int = -1,
+) -> list[tuple[str, dict[str, np.ndarray]]] | None:
     if entry.set_id in exclusions.excluded_set_ids:
         return None
     assert_not_holdout(entry.set_id)
@@ -447,22 +459,39 @@ def _extract_chart_chunk_with_mode(
     if len(local_notes) < 4:
         return None
 
-    return _build_chart_sample_dict(
-        stereo,
-        sr,
-        local_notes,
-        local_heavy,
-        chunk_s,
-        rng,
-        hpss_prob=hpss_prob,
-        disperser_prob=disperser_prob,
-        feat_dtype=feat_dtype,
-    )
+    u = float(rng.random())
+    if u < hpss_prob:
+        return [
+            _build_chart_sample_dict(
+                stereo, sr, local_notes, local_heavy, chunk_s, rng,
+                hpss_prob=0.0, disperser_prob=0.0, feat_dtype=feat_dtype, force_mode="hpss",
+            )
+        ]
+    if u < hpss_prob + disperser_prob and pair_id >= 0:
+        # Emit matched (clean, disperser) twin from the exact same audio chunk for pairwise delta supervision
+        clean_res = _build_chart_sample_dict(
+            stereo, sr, local_notes, local_heavy, chunk_s, rng,
+            hpss_prob=0.0, disperser_prob=0.0, feat_dtype=feat_dtype,
+            force_mode="clean", pair_id=pair_id, pair_role=1,
+        )
+        wet_res = _build_chart_sample_dict(
+            stereo, sr, local_notes, local_heavy, chunk_s, rng,
+            hpss_prob=0.0, disperser_prob=0.0, feat_dtype=feat_dtype,
+            force_mode="disperser", pair_id=pair_id, pair_role=2,
+        )
+        return [clean_res, wet_res]
+    mode = "disperser" if u < hpss_prob + disperser_prob else "clean"
+    return [
+        _build_chart_sample_dict(
+            stereo, sr, local_notes, local_heavy, chunk_s, rng,
+            hpss_prob=0.0, disperser_prob=0.0, feat_dtype=feat_dtype, force_mode=mode,
+        )
+    ]
 
 
 def _chart_worker_task(
     task: tuple[ChartSetEntry, int, HoldoutExclusionIndex, float, float, float, bool],
-) -> tuple[str, str, dict[str, np.ndarray]] | None:
+) -> tuple[str, list[tuple[str, dict[str, np.ndarray]]]] | None:
     entry, seed_i, exclusions, chunk_s, hpss_prob, disperser_prob, use_fp16 = task
     rng = np.random.default_rng(seed_i)
     res = _extract_chart_chunk_with_mode(
@@ -473,10 +502,11 @@ def _chart_worker_task(
         hpss_prob=hpss_prob,
         disperser_prob=disperser_prob,
         feat_dtype=np.float16 if use_fp16 else np.float32,
+        pair_id=int(seed_i),
     )
-    if res is None:
+    if not res:
         return None
-    return entry.corpus, res[0], res[1]
+    return entry.corpus, res
 
 
 def _extract_chart_tasks(
@@ -507,29 +537,28 @@ def _extract_chart_tasks(
         for i, ent in enumerate(expanded)
     ]
     chunks: list[dict[str, np.ndarray]] = []
-    stats: dict[str, int] = {"clean": 0, "hpss": 0, "disperser": 0}
+    stats: dict[str, int] = {"clean": 0, "hpss": 0, "disperser": 0, "disperser_pairs": 0}
+
+    def _consume(item: tuple[str, list[tuple[str, dict[str, np.ndarray]]]] | None) -> bool:
+        if item is None:
+            return False
+        corpus, built = item
+        if len(built) == 2:
+            stats["disperser_pairs"] += 1
+        for mode, sample in built:
+            chunks.append(sample)
+            stats[mode] = stats.get(mode, 0) + 1
+            stats[f"corpus_{corpus}"] = stats.get(f"corpus_{corpus}", 0) + 1
+        return len(chunks) >= target_chunks
 
     if workers > 1:
         with ProcessPoolExecutor(max_workers=workers) as ex:
             for item in ex.map(_chart_worker_task, tasks, chunksize=8):
-                if item is None:
-                    continue
-                corpus, mode, sample = item
-                chunks.append(sample)
-                stats[mode] = stats.get(mode, 0) + 1
-                stats[f"corpus_{corpus}"] = stats.get(f"corpus_{corpus}", 0) + 1
-                if len(chunks) >= target_chunks:
+                if _consume(item):
                     break
     else:
         for task in tasks:
-            item = _chart_worker_task(task)
-            if item is None:
-                continue
-            corpus, mode, sample = item
-            chunks.append(sample)
-            stats[mode] = stats.get(mode, 0) + 1
-            stats[f"corpus_{corpus}"] = stats.get(f"corpus_{corpus}", 0) + 1
-            if len(chunks) >= target_chunks:
+            if _consume(_chart_worker_task(task)):
                 break
     return chunks, stats
 
@@ -650,3 +679,51 @@ def prepare_chart_chunk_cache(
         stacked["count"] = np.int64(len(chunks))
         np.savez(cache_path, **stacked)
     return chunks
+
+
+_CHART_PAIR_META_KEYS: frozenset[str] = frozenset({"disp_pair_id", "disp_pair_role"})
+
+
+def sample_chart_batch_items(
+    chart_pool: list[dict[str, np.ndarray]],
+    n_chart: int,
+    rng: np.random.Generator,
+    augment_fn: Any,
+) -> tuple[list[dict[str, np.ndarray]], list[tuple[int, int, np.ndarray, np.ndarray]]]:
+    """Sample `n_chart` chart chunks, pairing Disperser chunks with their matched clean twins for delta loss."""
+    items: list[dict[str, np.ndarray]] = []
+    pairs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
+    if n_chart <= 0 or not chart_pool:
+        return items, pairs
+
+    clean_by_pid = {
+        int(c["disp_pair_id"]): c
+        for c in chart_pool
+        if int(c.get("disp_pair_id", -1)) >= 0 and int(c.get("disp_pair_role", 0)) == 1
+    }
+    non_disp = [c for c in chart_pool if int(c.get("disp_pair_role", 0)) != 2]
+
+    def _strip(d: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        return {k: v for k, v in d.items() if k not in _CHART_PAIR_META_KEYS}
+
+    while len(items) < n_chart:
+        rem = n_chart - len(items)
+        pool = chart_pool if rem >= 2 else (non_disp if non_disp else chart_pool)
+        raw = pool[int(rng.integers(0, len(pool)))]
+        role = int(raw.get("disp_pair_role", 0))
+        pid = int(raw.get("disp_pair_id", -1))
+        if role == 2 and rem >= 2 and pid in clean_by_pid:
+            clean_s = _strip(clean_by_pid[pid])
+            wet_s = _strip(raw)
+            delta_s = wet_s["disp_lag_s"].copy()
+            pair_mask = wet_s["disp_mask"].copy()
+            # Paired real chart Disperser uses pairwise delta loss (zero unpaired positive real bias)
+            wet_s["disp_mask"] = np.zeros_like(wet_s["disp_mask"])
+            aug_seed = int(rng.integers(0, 2**31 - 1))
+            idx_c = len(items)
+            items.append(augment_fn(clean_s, np.random.default_rng(aug_seed)))
+            items.append(augment_fn(wet_s, np.random.default_rng(aug_seed)))
+            pairs.append((idx_c + 1, idx_c, delta_s, pair_mask))
+            continue
+        items.append(augment_fn(_strip(raw), rng))
+    return items, pairs

@@ -12,7 +12,7 @@ feasibility masks. Emits Top-K structurally diverse, schema-valid
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -27,6 +27,7 @@ from ..intent import (
     query_ssm_lag,
 )
 from ..ir import ActiveKernelDoors, L3HardLocks, RhythmGrammarDocument, render_grammar, validate_ir
+from .rubato_fit import build_bar_drift_pchip_keyframes, eval_keyframes_beat_times_s
 from .skeleton_builder import (
     SegmentHypothesis,
     assemble_skeleton_document,
@@ -74,7 +75,8 @@ class Stage1DPParams:
     changepoint_mdl_nats: float = 1.85
     min_segment_dur_us: int = 250_000
     min_clock_dur_us: int = 1_200_000
-    min_ramp_dur_us: int = 4_500_000
+    min_ramp_dur_us: int = 1_200_000
+    ramp_knot_mdl_nats: float = 0.65
     accent_l1_blend: float = 0.75
     l1_norm_percentile: float = 96.0
     l1_clip_ceiling: float = 1.25
@@ -349,6 +351,31 @@ class _IntervalSurrogateCtx:
     t200: np.ndarray
     p_act: np.ndarray
     s_l1: np.ndarray
+    slice_stats: dict[tuple[int, int], tuple[int, int, float, float, float]] = field(default_factory=dict)
+
+
+def _get_slice_surrogate_stats(
+    iv_ctx: _IntervalSurrogateCtx,
+    seg_lo_us: int,
+    seg_hi_us: int,
+    prm: Stage1DPParams,
+) -> tuple[int, int, float, float, float]:
+    key = (seg_lo_us, seg_hi_us)
+    cached = iv_ctx.slice_stats.get(key)
+    if cached is not None:
+        return cached
+    i0 = int(np.searchsorted(iv_ctx.t200, seg_lo_us * 1e-6, side="left"))
+    i1 = int(np.searchsorted(iv_ctx.t200, seg_hi_us * 1e-6, side="right"))
+    if i1 <= i0:
+        res = (i0, i1, 0.0, 0.0, 0.0)
+    else:
+        p_act = iv_ctx.p_act[i0:i1]
+        score_act = prm.regime_mean_blend * float(np.mean(p_act)) + prm.regime_p85_blend * float(np.percentile(p_act, 85))
+        base_med = float(np.median(iv_ctx.s_l1[i0:i1]))
+        quiet_mean = float(np.mean(np.maximum(0.0, prm.pulse_quiet_floor - p_act)))
+        res = (i0, i1, score_act, base_med, quiet_mean)
+    iv_ctx.slice_stats[key] = res
+    return res
 
 
 def _build_interval_surrogate_ctx(phi: PhiEvidence, f_lo_us: int, f_hi_us: int, prm: Stage1DPParams) -> _IntervalSurrogateCtx:
@@ -379,43 +406,38 @@ def _score_segment_surrogate(
     """Fast Stage-1 segment negative log-posterior surrogate (aligned with `L3PhysObjective` currency)."""
     lo_s, hi_s = seg_lo_us * 1e-6, seg_hi_us * 1e-6
     dur_s = max(0.01, hi_s - lo_s)
-    i0 = int(np.searchsorted(iv_ctx.t200, lo_s, side="left"))
-    i1 = int(np.searchsorted(iv_ctx.t200, hi_s, side="right"))
+    i0, i1, score_act, base_med, quiet_mean = _get_slice_surrogate_stats(iv_ctx, seg_lo_us, seg_hi_us, prm)
     if i1 <= i0:
         return 0.0
 
-    p_act = iv_ctx.p_act[i0:i1]
-    score_act = prm.regime_mean_blend * float(np.mean(p_act)) + prm.regime_p85_blend * float(np.percentile(p_act, 85))
     if seg.kind == "break":
         hits_in = sum(1 for h in soft_hits_us if seg_lo_us <= h <= seg_hi_us)
         return dur_s * prm.break_llr_weight * (score_act - prm.break_equilibrium) + prm.break_hit_nll * float(hits_in)
 
     t_sc = iv_ctx.t200[i0:i1]
     s_l1 = iv_ctx.s_l1[i0:i1]
-    beat_ts: list[float] = []
-    for ki in range(len(seg.keyframes) - 1):
-        ka, kb = seg.keyframes[ki], seg.keyframes[ki + 1]
-        dq = max(1, kb.qRef - ka.qRef)
-        for st in range(dq):
-            beat_ts.append((ka.atUs + (kb.atUs - ka.atUs) * (float(st) / float(dq))) * 1e-6)
-    if seg.keyframes:
-        beat_ts.append(seg.keyframes[-1].atUs * 1e-6)
-    if not beat_ts:
-        return prm.break_hit_nll
+    kfs = seg.keyframes
+    if len(kfs) == 2 and kfs[0].interpToNext == "linear" and kfs[0].holdUs == 0:
+        dq = max(1, int(kfs[1].qRef - kfs[0].qRef))
+        bt_arr = np.linspace(float(kfs[0].atUs) * 1e-6, float(kfs[1].atUs) * 1e-6, dq + 1, dtype=np.float64)
+        med_p = float(kfs[1].atUs - kfs[0].atUs) * 1e-6 / float(dq)
+    else:
+        bt_arr = eval_keyframes_beat_times_s(kfs)
+        if bt_arr.size == 0:
+            return prm.break_hit_nll
+        med_p = float(np.median(np.diff(bt_arr))) if bt_arr.shape[0] >= 2 else (float(seg.clock.period_us) * 1e-6 if seg.clock else 0.5)
 
-    bt_arr = np.asarray(beat_ts, dtype=np.float64)
     vals = np.interp(bt_arr, t_sc, s_l1)
-    base_med = float(np.median(s_l1))
     min_p_s = float(config.min_period_us) * 1e-6
-    med_p = float(np.median(np.diff(bt_arr))) if bt_arr.shape[0] >= 2 else (float(seg.clock.period_us) * 1e-6 if seg.clock else 0.5)
     cov_scale = min(1.0, prm.beat_ref_period_s / max(med_p, min_p_s))
 
     e_beat = -prm.beat_quality_weight * dur_s * cov_scale * float(
         np.mean(vals) - max(prm.beat_baseline_floor, base_med + prm.beat_baseline_margin)
     )
-    quiet_pen = dur_s * prm.pulse_quiet_weight * float(np.mean(np.maximum(0.0, prm.pulse_quiet_floor - p_act)))
+    quiet_pen = dur_s * prm.pulse_quiet_weight * quiet_mean
     j_sc = float(seg.clock.joint_score) if seg.clock is not None else 0.0
     prior_bonus = -prm.clock_prior_scale * min(12.0, max(-4.0, j_sc))
+    ramp_mdl = prm.ramp_knot_mdl_nats * float(max(0, len(seg.keyframes) - 1)) if seg.kind == "ramp" else 0.0
 
     hit_pen = 0.0
     hits_seg = np.asarray([h * 1e-6 for h in soft_hits_us if seg_lo_us <= h <= seg_hi_us], dtype=np.float64)
@@ -425,7 +447,7 @@ def _score_segment_surrogate(
         u_ph = ((hits_seg - bt_arr[idxs]) / p_loc) % 1.0
         res_s = np.abs((u_ph - np.round(u_ph * 4.0) / 4.0) * p_loc)
         hit_pen = float(np.sum(np.minimum(prm.hit_max_nll, 0.5 * ((res_s / prm.hit_sigma_s) ** 2))))
-    return e_beat + quiet_pen + prior_bonus + hit_pen
+    return e_beat + quiet_pen + prior_bonus + ramp_mdl + hit_pen
 
 
 def _solve_free_interval_dp(
@@ -475,9 +497,10 @@ def _solve_free_interval_dp(
                 continue
 
             cp_pen = 0.0 if (a_idx == 0 or g_a in clamped_set) else prm.changepoint_mdl_nats
-            has_pin = any(g_a < pt < g_b for pt in pin_times)
+            blocks_break = any((g_a < pt < g_b) or (a_idx == 0 and pt == g_a) or (b_idx == n_g and pt == g_b) for pt in pin_times)
+            has_pin = any(g_a <= pt <= g_b for pt in pin_times)
 
-            if not has_pin:
+            if not blocks_break:
                 brk_seg = SegmentHypothesis(kind="break", start_us=g_a, end_us=g_b)
                 tot_brk = dp_cost[a_idx] + cp_pen + _score_segment_surrogate(loc_iv_ctx, g_a, g_b, brk_seg, soft_hits_us, config, prm)
                 if tot_brk < dp_cost[b_idx]:
@@ -507,12 +530,19 @@ def _solve_free_interval_dp(
                     dp_prev[b_idx] = (a_idx, c_seg)
 
             if allow_ramp and dur_us >= prm.min_ramp_dur_us and pre_traj is not None:
-                ramp_seg = detect_sparse_pchip_ramp_segment(phi, g_a, g_b, hard_locks, config, precomputed_traj=pre_traj)
-                if ramp_seg is not None:
-                    tot_rmp = dp_cost[a_idx] + cp_pen + _score_segment_surrogate(loc_iv_ctx, g_a, g_b, ramp_seg, soft_hits_us, config, prm)
-                    if tot_rmp < dp_cost[b_idx]:
-                        dp_cost[b_idx] = tot_rmp
-                        dp_prev[b_idx] = (a_idx, ramp_seg)
+                wt_all, p_all = pre_traj
+                i_lo = int(np.searchsorted(wt_all, g_a * 1e-6 - 0.45, side="left"))
+                i_hi = int(np.searchsorted(wt_all, g_b * 1e-6 + 0.45, side="right"))
+                if i_hi - i_lo >= 3:
+                    p_sub = p_all[i_lo:i_hi]
+                    req_ratio = 1.07 if (a_idx == 0 and b_idx == n_g) else (1.15 if dur_us >= 3_500_000 else 1.18)
+                    if float(np.max(p_sub)) >= req_ratio * max(float(np.min(p_sub)), 1e-4):
+                        ramp_seg = detect_sparse_pchip_ramp_segment(phi, g_a, g_b, hard_locks, config, precomputed_traj=pre_traj)
+                        if ramp_seg is not None:
+                            tot_rmp = dp_cost[a_idx] + cp_pen + _score_segment_surrogate(loc_iv_ctx, g_a, g_b, ramp_seg, soft_hits_us, config, prm)
+                            if tot_rmp < dp_cost[b_idx]:
+                                dp_cost[b_idx] = tot_rmp
+                                dp_prev[b_idx] = (a_idx, ramp_seg)
 
     path: list[SegmentHypothesis] = []
     cur = n_g
@@ -531,6 +561,99 @@ def _solve_free_interval_dp(
         else:
             merged.append(s)
     return merged
+
+
+def _propose_bar_drift_and_rubato_candidates(
+    prepared: RhythmGrammarDocument,
+    scope_us: tuple[int, int],
+    phi: PhiEvidence,
+    compiled: CompiledIntent,
+    config: SolverV2Config,
+    clocks: tuple[ClockHypothesis, ...],
+    dp_by_iv: list[tuple[tuple[int, int], list[SegmentHypothesis]]],
+    iv_precomp: list[tuple[int, int, list[tuple[int, int]], list[int], _IntervalSurrogateCtx, AcousticCombContext, tuple[np.ndarray, np.ndarray] | None]],
+) -> list[tuple[RhythmGrammarDocument, ClockHypothesis | None, str]]:
+    """Build targeted Regime C live-band bar-drift & Regime A/B/D `M1b_hermite_v1` skeletons for Stage-2 L3 scoring."""
+    extras: list[tuple[RhythmGrammarDocument, ClockHypothesis | None, str]] = []
+    if not dp_by_iv:
+        return extras
+
+    # 1. Regime C bar-level drift refinement on top steady clock (returns None in <0.2 ms on steady tracks)
+    if clocks:
+        top_clk = clocks[0]
+        drift_by_iv: list[tuple[tuple[int, int], list[SegmentHypothesis]]] = []
+        any_drift = False
+        for iv_bounds, segs in dp_by_iv:
+            new_segs: list[SegmentHypothesis] = []
+            for seg in segs:
+                if seg.kind == "clock" and seg.clock is not None:
+                    d_kfs = build_bar_drift_pchip_keyframes(seg.clock, seg.start_us, seg.end_us, phi, compiled.hard_locks)
+                    if d_kfs is not None:
+                        any_drift = True
+                        new_segs.append(
+                            SegmentHypothesis(
+                                kind="ramp",
+                                start_us=seg.start_us,
+                                end_us=seg.end_us,
+                                clock=seg.clock,
+                                keyframes=tuple(d_kfs),
+                                meter_num=seg.meter_num,
+                                meter_den=seg.meter_den,
+                            )
+                        )
+                        continue
+                new_segs.append(seg)
+            drift_by_iv.append((iv_bounds, new_segs))
+        if any_drift:
+            d_doc = assemble_skeleton_document(prepared, scope_us, drift_by_iv, compiled.hard_locks, "m1b_drift")
+            if d_doc is not None:
+                extras.append((d_doc, top_clk, "m1b_bar_drift"))
+
+    # 2. Dedicated whole-interval Regime A/B/D M1b_hermite_v1 candidate (including multi-pin variable-tempo HITL!)
+    whole_rub_by_iv: list[tuple[tuple[int, int], list[SegmentHypothesis]]] = []
+    any_whole_rub = False
+    whole_clk: ClockHypothesis | None = None
+    for (iv_bounds, segs), (f_lo, f_hi, iv_brks, _g, _c, _cb, traj_iv) in zip(dp_by_iv, iv_precomp):
+        if traj_iv is not None and not iv_brks:
+            r_seg = detect_sparse_pchip_ramp_segment(
+                phi, f_lo, f_hi, compiled.hard_locks, config, precomputed_traj=traj_iv
+            )
+            if r_seg is not None:
+                any_whole_rub = True
+                whole_clk = whole_clk or r_seg.clock
+                whole_rub_by_iv.append((iv_bounds, [r_seg]))
+                continue
+        whole_rub_by_iv.append((iv_bounds, segs))
+    if any_whole_rub:
+        wr_doc = assemble_skeleton_document(prepared, scope_us, whole_rub_by_iv, compiled.hard_locks, "m1b_whole")
+        if wr_doc is not None:
+            extras.append((wr_doc, whole_clk, "m1b_rubato_whole"))
+
+    # 3. Sub-segment Regime A/B/D M1b_hermite_v1 candidate when DP chose steady despite clear period variation
+    has_dp_ramp = any(seg.kind == "ramp" for _iv, segs in dp_by_iv for seg in segs)
+    if not has_dp_ramp:
+        rubato_by_iv: list[tuple[tuple[int, int], list[SegmentHypothesis]]] = []
+        any_rubato = False
+        rub_clk: ClockHypothesis | None = None
+        for (iv_bounds, segs), (_flo, _fhi, _brks, _g, _c, _cb, traj_iv) in zip(dp_by_iv, iv_precomp):
+            new_segs = []
+            for seg in segs:
+                if seg.kind == "clock" and traj_iv is not None:
+                    r_seg = detect_sparse_pchip_ramp_segment(
+                        phi, seg.start_us, seg.end_us, compiled.hard_locks, config, precomputed_traj=traj_iv
+                    )
+                    if r_seg is not None:
+                        any_rubato = True
+                        rub_clk = rub_clk or r_seg.clock
+                        new_segs.append(r_seg)
+                        continue
+                new_segs.append(seg)
+            rubato_by_iv.append((iv_bounds, new_segs))
+        if any_rubato:
+            r_doc = assemble_skeleton_document(prepared, scope_us, rubato_by_iv, compiled.hard_locks, "m1b_rub")
+            if r_doc is not None:
+                extras.append((r_doc, rub_clk, "m1b_rubato"))
+    return extras
 
 
 def propose_l1_skeletons(
@@ -614,6 +737,12 @@ def propose_l1_skeletons(
         c_doc = assemble_skeleton_document(prepared, scope_us, iv_segs, compiled.hard_locks, f"clk{idx_c}")
         if c_doc is not None:
             _try_append_unique(c_doc, clk, f"lattice_{idx_c}")
+
+    # 3. Targeted M1b_hermite_v1 bar-drift (Regime C) and rubato (Regime A/B/D) candidates for Stage-2 L3 reranking
+    for r_doc, r_clk, r_tag in _propose_bar_drift_and_rubato_candidates(
+        prepared, scope_us, phi, compiled, config, clocks, dp_by_iv, iv_precomp
+    ):
+        _try_append_unique(r_doc, r_clk, r_tag)
 
     if not dedup_skels:
         brk_ivs = [((f_lo, f_hi), [SegmentHypothesis(kind="break", start_us=f_lo, end_us=f_hi)]) for f_lo, f_hi in free_ivs]

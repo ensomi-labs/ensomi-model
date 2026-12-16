@@ -8,7 +8,14 @@ from __future__ import annotations
 from fractions import Fraction
 import math
 
-from .types import IRValidationError, L1BeatKeyframe, L1PulseEpoch, SwingSpec, _floor_half_up
+from .types import (
+    EpochBoundaryBridgeSpan,
+    IRValidationError,
+    L1BeatKeyframe,
+    L1PulseEpoch,
+    SwingSpec,
+    _floor_half_up,
+)
 
 _MAX_SUB_US_OFFSET = math.nextafter(1.0, 0.0) - 0.5
 
@@ -71,6 +78,8 @@ def _exact_linear_eval_int(
 
     kf_first = kfs[0]
     if qn < kf_first.qRef * qd:
+        if epoch.headBridgeSpan is not None and qn >= (kf_first.qRef - 1) * qd:
+            return None
         if epoch.headBeatSpanUs is None:
             return None
         if kf_first.subUsOffset == 0.0:
@@ -81,6 +90,8 @@ def _exact_linear_eval_int(
 
     kf_last = kfs[-1]
     if qn > kf_last.qRef * qd:
+        if epoch.tailBridgeSpan is not None and qn <= (kf_last.qRef + 1) * qd:
+            return None
         if epoch.tailBeatSpanUs is None:
             return None
         anchor_l = int(kf_last.atUs) + int(kf_last.holdUs)
@@ -130,6 +141,8 @@ def _exact_linear_eval(
                 return _finalize(int(kf.atUs), _sub_offset_to_fraction(kf.subUsOffset))
 
     if q_tilde < kfs[0].qRef:
+        if epoch.headBridgeSpan is not None and q_tilde >= kfs[0].qRef - 1:
+            return None
         if epoch.headBeatSpanUs is None:
             return None
         kf0 = kfs[0]
@@ -137,6 +150,8 @@ def _exact_linear_eval(
         return _finalize(int(kf0.atUs), off)
 
     if q_tilde > kfs[-1].qRef:
+        if epoch.tailBridgeSpan is not None and q_tilde <= kfs[-1].qRef + 1:
+            return None
         if epoch.tailBeatSpanUs is None:
             return None
         kfl = kfs[-1]
@@ -243,6 +258,34 @@ def eval_hermite_deriv(alpha: float, dy: float, dq: float, m0: float, m1: float)
     dh10 = 3.0 * a2 - 4.0 * alpha + 1.0
     dh11 = 3.0 * a2 - 2.0 * alpha
     return (dh01 * dy) / dq + dh10 * m0 + dh11 * m1
+
+
+def exact_hermite_deriv_bounds(dy: float, dq: float, m0: float, m1: float) -> tuple[float, float]:
+    """Exact analytical (min, max) of cubic Hermite derivative H'(u) on u in [0, 1]."""
+    delta = dy / dq
+    vals = [m0, m1]
+    a = 3.0 * (m0 + m1 - 2.0 * delta)
+    if abs(a) > 1e-12 * max(1.0, abs(delta)):
+        u_star = (2.0 * m0 + m1 - 3.0 * delta) / a
+        if 0.0 < u_star < 1.0:
+            vals.append(eval_hermite_deriv(u_star, dy, dq, m0, m1))
+    return min(vals), max(vals)
+
+
+def _eval_bridge_span(bridge: EpochBoundaryBridgeSpan, alpha: float) -> tuple[float, float]:
+    """Evaluate 1-qRef-unit boundary bridge span at normalized alpha in [0, 1]."""
+    dy = float(bridge.dyUs)
+    if bridge.interp == "linear":
+        return alpha * dy, dy
+    if bridge.interp == "quad_ramp":
+        s = float(bridge.rampSkew)
+        f = (1.0 - s) * alpha + s * (alpha * alpha)
+        return f * dy, ((1.0 - s) + 2.0 * s * alpha) * dy
+    if bridge.interp == "pchip":
+        m0 = float(bridge.startSlopeUsPerBeat) if bridge.startSlopeUsPerBeat is not None else dy
+        m1 = float(bridge.endSlopeUsPerBeat) if bridge.endSlopeUsPerBeat is not None else dy
+        return eval_hermite_offset(alpha, dy, 1.0, m0, m1), eval_hermite_deriv(alpha, dy, 1.0, m0, m1)
+    raise IRValidationError(f"Unknown bridge span interp: {bridge.interp!r}")
 
 
 def _interval_dy_us(kf0: L1BeatKeyframe, kf1: L1BeatKeyframe) -> float:
@@ -430,6 +473,11 @@ def _eval_epoch_ref_curve(
             return (int(kf.atUs), float(kf.subUsOffset), _keyframe_exact_deriv(epoch, pchip_params, k))
 
     if q_tilde < q0_first - 1e-9:
+        if epoch.headBridgeSpan is not None and q_tilde >= q0_first - 1.0 - 1e-9:
+            kf0 = kfs[0]
+            alpha = max(0.0, min(1.0, 1.0 + (q_tilde - q0_first)))
+            span_off, deriv = _eval_bridge_span(epoch.headBridgeSpan, alpha)
+            return (int(kf0.atUs), (float(kf0.subUsOffset) - float(epoch.headBridgeSpan.dyUs)) + span_off, deriv)
         if epoch.headBeatSpanUs is None:
             return None
         kf0 = kfs[0]
@@ -437,6 +485,12 @@ def _eval_epoch_ref_curve(
         return (int(kf0.atUs), float(kf0.subUsOffset) + (q_tilde - q0_first) * slope, slope)
 
     if q_tilde > q_last + 1e-9:
+        if epoch.tailBridgeSpan is not None and q_tilde <= q_last + 1.0 + 1e-9:
+            kfl = kfs[-1]
+            alpha = max(0.0, min(1.0, q_tilde - q_last))
+            span_off, deriv = _eval_bridge_span(epoch.tailBridgeSpan, alpha)
+            anchor = int(kfl.atUs) + int(kfl.holdUs)
+            return (anchor, float(kfl.subUsOffset) + span_off, deriv)
         if epoch.tailBeatSpanUs is None:
             return None
         kfl = kfs[-1]

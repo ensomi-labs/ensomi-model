@@ -498,3 +498,93 @@ def inject_granular_foley_bed(
         peak = max(1e-6, float(np.max(np.abs(grain))))
         amp = level * float(rng.uniform(0.25, 1.15))
         add_stereo_at(buf, int(t_pos * sr), (grain / peak * amp).astype(np.float32), pan=float(rng.uniform(0.08, 0.92)))
+
+
+def synth_soft_rising_sweep_with_cutoff(
+    rng: np.random.Generator,
+    rise_s: float,
+    cutoff_s: float,
+    sr: int,
+    *,
+    base_freq_hz: float | None = None,
+) -> np.ndarray:
+    """Synthesize a soft-attack rising breathy/filtered sweep ending in an abrupt sharp cutoff."""
+    dur_s = max(0.06, float(rise_s) + float(cutoff_s))
+    n = max(64, int(round(dur_s * sr)))
+    n_rise = max(32, min(n - 16, int(round(rise_s * sr))))
+    n_cut = max(16, n - n_rise)
+    t = np.arange(n, dtype=np.float64) / float(sr)
+
+    f0 = float(rng.uniform(220.0, 620.0)) if base_freq_hz is None else float(base_freq_hz)
+    # Upward frequency / brightness swell with breathy upper-mid noise (re:Turning B30/B31 physics)
+    f_t = f0 * (1.0 + float(rng.uniform(0.15, 0.55)) * (t / max(dur_s, 1e-4)))
+    ph = 2.0 * math.pi * np.cumsum(f_t) / float(sr)
+    tone = 0.65 * np.sin(ph) + 0.35 * np.sin(2.0 * ph) + 0.22 * np.sin(3.0 * ph) + 0.14 * np.sin(5.0 * ph)
+
+    nyq = 0.5 * float(sr)
+    bp_lo = float(rng.uniform(1200.0, 2600.0)) / nyq
+    bp_hi = min(0.92, float(rng.uniform(5200.0, 9800.0)) / nyq)
+    breath = sosfilt(butter(2, [bp_lo, max(bp_lo + 0.05, bp_hi)], btype="bandpass", output="sos"), rng.normal(0.0, 1.0, n))
+    raw = 0.45 * tone + 0.65 * breath
+
+    # Smooth convex rise over [0, rise_s], then abrupt sharp drop over [rise_s, rise_s + cutoff_s]
+    env = np.empty(n, dtype=np.float64)
+    env[:n_rise] = np.linspace(0.0, 1.0, n_rise) ** float(rng.uniform(1.2, 2.2))
+    env[n_rise:] = np.linspace(1.0, 0.0, n_cut) ** 0.7
+    wav = raw * env
+    return (wav / max(1e-6, float(np.max(np.abs(wav))))).astype(np.float32)
+
+
+def synth_pure_lowband_pitch_glide(
+    rng: np.random.Generator,
+    dur_s: float,
+    sr: int,
+    *,
+    f_start_hz: float | None = None,
+    f_end_hz: float | None = None,
+    disperser_sos: np.ndarray | None = None,
+    hf_leak_gain: float = 0.0,
+) -> np.ndarray:
+    """Synthesize a pure low-band 176->52 Hz downward pitch-glide bass re-attack (near-zero >1.5 kHz)."""
+    n = max(64, int(round(dur_s * sr)))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    f0 = float(rng.uniform(135.0, 225.0)) if f_start_hz is None else float(f_start_hz)
+    f1 = float(rng.uniform(42.0, 66.0)) if f_end_hz is None else float(f_end_hz)
+    tau = float(rng.uniform(0.025, 0.065))
+    phase = 2.0 * math.pi * (f1 * t + (f0 - f1) * tau * (1.0 - np.exp(-t / tau)))
+    # Fundamental + mild lowpass-warm 2nd/3rd harmonic (kept strictly low-band!)
+    wav = np.sin(phase) + 0.28 * np.sin(2.0 * phase) + 0.10 * np.sin(3.0 * phase)
+    atk = np.minimum(1.0, t / float(rng.uniform(0.004, 0.012)))
+    rel = np.minimum(1.0, (dur_s - t) / min(0.035, 0.25 * dur_s))
+    wav *= atk * rel * np.exp(-t / max(0.08, dur_s * 0.95))
+    sos_lp = butter(3, min(0.40 * sr, float(rng.uniform(320.0, 520.0))) / (0.5 * sr), btype="lowpass", output="sos")
+    wav = sosfilt(sos_lp, wav)
+    if hf_leak_gain > 0.0:
+        click = rng.normal(0.0, 1.0, n) * np.exp(-t / 0.005)
+        wav = wav + float(hf_leak_gain) * click
+    if disperser_sos is not None:
+        wav = sosfilt(disperser_sos, np.pad(wav, (0, int(0.14 * sr))))[:n]
+    return (wav / max(1e-6, float(np.max(np.abs(wav))))).astype(np.float32)
+
+
+def inject_speech_formant_glides(
+    buf: np.ndarray,
+    rng: np.random.Generator,
+    sr: int,
+    *,
+    lo_s: float,
+    hi_s: float,
+    target_rms: float = 0.032,
+) -> None:
+    """Inject dense continuous speech with 85-240 Hz F0 pitch glides (adversarial low-band/AGC negative)."""
+    i0 = max(0, int(round(lo_s * sr)))
+    i1 = min(buf.shape[0], int(round(hi_s * sr)))
+    if i1 - i0 < 512:
+        return
+    tmp = np.zeros((i1 - i0, 2), dtype=np.float32)
+    # 2-3 slightly overlapping voice layers eliminate long digital silence gaps (continuous -24..-32 dBFS speech)
+    for _ in range(int(rng.integers(2, 4))):
+        inject_realistic_speech_stream(tmp, rng, sr, lo_s=0.0, hi_s=(i1 - i0) / float(sr), gain=0.28)
+    rms = float(np.sqrt(np.mean(tmp * tmp) + 1e-12))
+    if rms > 1e-6:
+        buf[i0:i1] += (tmp * (float(target_rms) / rms)).astype(np.float32)

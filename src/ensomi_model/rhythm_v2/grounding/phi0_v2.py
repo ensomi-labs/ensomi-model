@@ -403,81 +403,154 @@ def _to_poisson_density(act: np.ndarray, fps_200: float, floor_thr: float, sigma
     return (gain * (np.clip(exc, 0.0, 1.85) ** 1.30)).astype(np.float32)
 
 
+def _compute_hann_acf_periodicity_50(c50: np.ndarray, fps_c: float) -> np.ndarray:
+    """Biased Hann-windowed 2.8 s local periodicity contrast with harmonic 2L support (zero boxcar leak)."""
+    n50 = c50.shape[0]
+    w_acf = int(round(2.8 * fps_c))
+    h_acf = max(1, int(round(0.35 * fps_c)))
+    l_val0 = max(2, int(round(0.08 * fps_c)))
+    min_l = max(l_val0 + 1, int(round(0.20 * fps_c)))
+    max_l = max(min_l + 2, int(round(1.65 * fps_c)))
+    per_50 = np.zeros(n50, dtype=np.float64)
+    if n50 < min_l + 10:
+        return per_50
+
+    p_acc = np.zeros(n50, dtype=np.float64)
+    w_acc = np.zeros(n50, dtype=np.float64)
+    for st in range(0, max(1, n50 - w_acf // 2), h_acf):
+        en = min(n50, st + w_acf)
+        seg_len = en - st
+        if seg_len <= min_l + 5:
+            continue
+        seg = c50[st:en]
+        win = np.hanning(seg_len)
+        w_sum = float(np.sum(win))
+        if w_sum < 1e-6:
+            continue
+        mu = float(np.sum(seg * win) / w_sum)
+        seg_w = (seg - mu) * win
+        e0 = float(np.sum(seg_w * seg_w))
+        w_ola = win * win
+        if e0 > 1e-8:
+            n_fft = 1 << (2 * seg_len - 1).bit_length()
+            f_seg = np.fft.rfft(seg_w, n=n_fft)
+            raw_ac = np.fft.irfft(f_seg * np.conj(f_seg), n=n_fft)[:seg_len]
+            hi_l = min(max_l, seg_len - 3)
+            # Biased Hann ACF prevents large-lag variance inflation on pink noise, shimmer, and speech
+            acf = np.clip(raw_ac[: hi_l + 1] / max(float(raw_ac[0]), 1e-9), -1.0, 1.0)
+            run_min = np.maximum(0.0, np.minimum.accumulate(acf[l_val0:]))
+            contrast = np.maximum(0.0, acf[min_l : hi_l + 1] - run_min[min_l - l_val0 : hi_l + 1 - l_val0])
+            med_c = float(np.median(contrast)) if contrast.size > 0 else 0.0
+            pk = float(np.max(contrast) - 0.5 * med_c) if contrast.size > 0 else 0.0
+            best_lag = min_l + (int(np.argmax(contrast)) if contrast.size > 0 else 0)
+            if 2 * best_lag <= hi_l:
+                c2_sl = contrast[max(0, 2 * best_lag - min_l - 2) : min(len(contrast), 2 * best_lag - min_l + 3)]
+                pk = 0.65 * pk + 0.35 * (float(np.max(c2_sl)) if c2_sl.size > 0 else 0.0)
+            c_seg = seg[seg_len // 4 : max(seg_len // 4 + 2, (3 * seg_len) // 4)]
+            mod_str = float(np.percentile(c_seg, 95) - np.percentile(c_seg, 50))
+            mod_gate = 1.0 / (1.0 + math.exp(-max(-20.0, min(20.0, (mod_str - 0.16) / 0.05))))
+            p_acc[st:en] += w_ola * (max(0.0, min(1.0, pk)) * mod_gate)
+        w_acc[st:en] += w_ola
+
+    valid_p = w_acc > 1e-8
+    per_50[valid_p] = p_acc[valid_p] / w_acc[valid_p]
+    return per_50
+
+
 def _estimate_pulse_active_and_sigma(
     s_sub_corr: np.ndarray,
     s_lowmid: np.ndarray,
     s_mid: np.ndarray,
     s_high: np.ndarray,
     s_chroma: np.ndarray,
+    raw_proj: np.ndarray,
+    disp_lag_s: np.ndarray,
     rms_db_200: np.ndarray,
+    abs_floor_200: np.ndarray,
     fps_200: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Estimate continuous pulse_active in [0, 1] and timing uncertainty sigma_pcenter in [0.005, 0.045]."""
+    """Estimate dual-channel pulse_active in [0, 1] and attack-calibrated sigma_pcenter in [0.008, 0.038]."""
     n_200 = s_mid.shape[0]
+    win_db = max(5, int(round(0.60 * fps_200)))
+    sm_db = ndimage.uniform_filter1d(rms_db_200, size=win_db, mode="nearest")
+    # Power-domain 0.60 s RMS prevents exact digital-zero gaps between dry drum hits from tripping the -44 dB floor
+    rms_lin = 10.0 ** (np.clip(rms_db_200, -120.0, 40.0) / 20.0)
+    sm_pwr_db = 10.0 * np.log10(np.maximum(ndimage.uniform_filter1d(rms_lin * rms_lin, size=win_db, mode="nearest"), 1e-18))
+    abs_floor_gate = 1.0 / (1.0 + np.exp(-np.clip((sm_pwr_db - (-44.0)) / 3.5, -30.0, 30.0)))
+
+    # Volume-invariant Weber-Fechner dB-mel periodicity envelope (detects quiet -30 dBFS periodic strings cleanly)
+    db_mel = 20.0 * np.log10(np.maximum(raw_proj[:, :20].astype(np.float64), 1.5e-3))
+    lm_sm = ndimage.gaussian_filter1d(db_mel, sigma=2.0, axis=0)
+    lm_rise = np.zeros_like(lm_sm)
+    if n_200 > 4:
+        lm_rise[4:] = np.maximum(0.0, lm_sm[4:] - lm_sm[:-4])
+    db_chroma = _compute_chroma_flux_200(raw_proj[:, 20:], abs_floor_200)
+    per_env_200 = (np.mean(lm_rise, axis=1) / 4.0) * abs_floor_200 + 1.2 * db_chroma + 0.55 * s_sub_corr
+
+    env_exc = np.maximum(0.0, per_env_200 - _fast_running_median(per_env_200, int(round(0.35 * fps_200)), decimate=4))
+    loc_env = ndimage.uniform_filter1d(env_exc, size=max(5, int(round(0.45 * fps_200))), mode="nearest")
+    loc_act = np.clip(loc_env / 0.05, 0.0, 1.0)
+
+    sub_step = 4
+    per_50 = _compute_hann_acf_periodicity_50(env_exc[::sub_step], fps_200 / float(sub_step))
+    per_200 = np.interp(
+        np.arange(n_200, dtype=np.float64),
+        np.arange(0, n_200, sub_step, dtype=np.float64)[: per_50.shape[0]],
+        per_50,
+    ) * loc_act
+
+    # Channel A: loud active musical groove (bridges Disperser/syncopated drops & sharp drop seams)
     peak_db = float(np.percentile(rms_db_200, 92)) if rms_db_200.size > 0 else -60.0
-    # Smooth local dB envelope (0.6 s) captures dynamic drops into spoken intros / ambient breaks
-    sm_db = ndimage.uniform_filter1d(rms_db_200, size=max(5, int(round(0.60 * fps_200))))
     db_rel = sm_db - peak_db
     db_gate = 1.0 / (1.0 + np.exp(-np.clip((db_rel + 14.5) / 2.8, -30.0, 30.0)))
-
-    # Amplitude-weight onset envelope so -15 dB speech/pad shimmer does not saturate local max
     local_amp = 1.0 / (1.0 + np.exp(-np.clip((db_rel + 16.0) / 3.5, -30.0, 30.0)))
     comb = local_amp * np.maximum(
         np.maximum(s_sub_corr, s_lowmid),
         np.maximum(0.80 * s_mid, np.maximum(0.70 * s_high, 0.88 * s_chroma)),
     )
-
     win = max(5, int(round(1.2 * fps_200)))
-    mean_c = ndimage.uniform_filter1d(comb, size=win)
-    max_c = ndimage.maximum_filter1d(comb, size=max(3, int(round(0.45 * fps_200))))
-    smooth_max = ndimage.uniform_filter1d(max_c, size=win)
-
-    # Peak-above-nonnegative-valley ACF periodicity contrast rejects slow pad swells & aperiodic speech
-    sub_step = 4
-    c50 = comb[::sub_step]
-    fps_c = fps_200 / float(sub_step)
-    w_acf = int(round(2.6 * fps_c))
-    h_acf = max(1, int(round(0.5 * fps_c)))
-    l_val0 = max(2, int(round(0.06 * fps_c)))
-    min_l = max(l_val0 + 1, int(round(0.20 * fps_c)))
-    max_l = max(min_l + 2, int(round(2.10 * fps_c)))
-    per_50 = np.full(c50.shape[0], 0.20, dtype=np.float64)
-
-    if c50.shape[0] >= max_l + 8:
-        p_acc = np.zeros(c50.shape[0], dtype=np.float64)
-        p_w = np.zeros(c50.shape[0], dtype=np.float64)
-        for st in range(0, max(1, c50.shape[0] - w_acf // 2), h_acf):
-            en = min(c50.shape[0], st + w_acf)
-            seg = c50[st:en] - float(np.mean(c50[st:en]))
-            var_s = float(np.mean(seg * seg))
-            if var_s > 1e-8 and seg.shape[0] > min_l + 3:
-                n_fft = 1 << (2 * seg.shape[0] - 1).bit_length()
-                f_seg = np.fft.rfft(seg, n=n_fft)
-                raw_ac = np.fft.irfft(f_seg * np.conj(f_seg), n=n_fft)[: seg.shape[0]]
-                hi_l = min(max_l, seg.shape[0] - 2)
-                counts = np.arange(seg.shape[0], seg.shape[0] - hi_l - 1, -1, dtype=np.float64)
-                acf = np.clip((raw_ac[: hi_l + 1] / np.maximum(counts, 1.0)) / var_s, -1.0, 1.0)
-                run_min = np.maximum(0.0, np.minimum.accumulate(acf[l_val0:]))
-                contrast = np.maximum(0.0, acf[min_l : hi_l + 1] - run_min[min_l - l_val0 : hi_l + 1 - l_val0])
-                pk = float(np.max(contrast)) if contrast.size > 0 else 0.0
-                p_acc[st:en] += np.clip(pk, 0.0, 1.0)
-                p_w[st:en] += 1.0
-        valid_p = p_w > 0.0
-        per_50[valid_p] = p_acc[valid_p] / p_w[valid_p]
-
-    per_200 = np.interp(
-        np.arange(n_200, dtype=np.float64),
-        np.arange(0, n_200, sub_step, dtype=np.float64)[: per_50.shape[0]],
-        per_50,
+    mean_c = ndimage.uniform_filter1d(comb, size=win, mode="nearest")
+    smooth_max = ndimage.uniform_filter1d(
+        ndimage.maximum_filter1d(comb, size=max(3, int(round(0.45 * fps_200)))),
+        size=win,
+        mode="nearest",
     )
-    # Require either clear periodicity or strong sustained musical onset density + loudness
-    score_raw = 0.30 * mean_c + 0.25 * smooth_max + 0.55 * per_200
-    logit = (score_raw - 0.25) / 0.055
-    pulse_active = np.clip(db_gate / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0))), 0.005, 0.995).astype(np.float32)
+    loud_score = 0.30 * mean_c + 0.25 * smooth_max + 0.55 * per_200
+    loud_active = (db_gate * abs_floor_gate) / (1.0 + np.exp(-np.clip((loud_score - 0.25) / 0.055, -30.0, 30.0)))
 
-    sharpness = np.clip(np.maximum(s_high, 0.85 * s_mid) / (0.25 + s_chroma + 0.5 * s_sub_corr), 0.0, 1.5)
-    sigma_s = np.clip(0.024 - 0.013 * np.clip(sharpness, 0.0, 1.2), 0.007, 0.038).astype(np.float32)
+    # Channel B: volume-invariant quiet periodicity (rescues -30 dBFS periodic strings without firing on shimmer/speech)
+    quiet_active = abs_floor_gate / (1.0 + np.exp(-np.clip((per_200 - 0.235) / 0.028, -30.0, 30.0)))
+    pulse_active = np.clip(np.maximum(loud_active, quiet_active), 0.005, 0.995).astype(np.float32)
+
+    # Physical attack-slope ratio (5 ms / 30 ms rise across >=200 Hz bands) calibrates sigma_pcenter:
+    # sharp drums/EDM/piano -> 13-14 ms (matching DSP smoothing floor); soft bowed strings/pads -> 21-28 ms; breaks -> 32 ms
+    db_trans = db_mel[:, 6:]
+    r1 = np.mean(np.maximum(0.0, np.diff(db_trans, axis=0, prepend=db_trans[:1])), axis=1)
+    r6 = np.zeros(n_200, dtype=np.float64)
+    if n_200 > 6:
+        r6[6:] = np.mean(np.maximum(0.0, db_trans[6:] - db_trans[:-6]), axis=1)
+    win_sig = max(5, int(round(0.80 * fps_200)))
+    pk_win = max(3, int(round(0.45 * fps_200)))
+    p1 = ndimage.uniform_filter1d(ndimage.maximum_filter1d(r1, size=pk_win), size=win_sig, mode="nearest")
+    p6 = ndimage.uniform_filter1d(ndimage.maximum_filter1d(r6, size=pk_win), size=win_sig, mode="nearest")
+    slope_ratio = p1 / np.maximum(p6, 1e-4)
+    disp_pad = np.where(disp_lag_s >= 0.024, 0.0010, 0.0)
+    sigma_active = np.clip(0.042 - 0.060 * np.clip(slope_ratio, 0.22, 0.48) + disp_pad, 0.0132, 0.030)
+    sigma_s = np.clip(pulse_active * sigma_active + (1.0 - pulse_active) * 0.032, 0.009, 0.038).astype(np.float32)
     return pulse_active, sigma_s
+
+
+def _compute_chroma_flux_200(raw_chroma_proj: np.ndarray, abs_floor_200: np.ndarray) -> np.ndarray:
+    """Compute Weber-Fechner dB-floored harmonic cosine novelty at 200 Hz."""
+    n_200 = raw_chroma_proj.shape[0]
+    chr_200 = 20.0 * np.log10(np.maximum(raw_chroma_proj.T.astype(np.float64), 1.5e-3))
+    chr_200 = ndimage.gaussian_filter1d(chr_200, sigma=1.5, axis=1)
+    chr_rel = chr_200 - np.mean(chr_200, axis=0, keepdims=True)
+    chr_norm = chr_rel / (np.linalg.norm(chr_rel, axis=0, keepdims=True) + 1e-8)
+    raw_chroma = np.zeros(n_200, dtype=np.float64)
+    if n_200 >= 7:
+        raw_chroma[3:-3] = np.maximum(0.0, 1.0 - np.sum(chr_norm[:, :-6] * chr_norm[:, 6:], axis=0))
+    return raw_chroma * abs_floor_200
 
 
 def _extract_200_and_50hz_streams(
@@ -518,12 +591,14 @@ def _extract_200_and_50hz_streams(
     n_200 = times_200.shape[0]
     rms_db_200 = 20.0 * np.log10(rms_200.astype(np.float64) + 1e-9)
 
+    # SNR-preserving log1p mel onset flux (prevents -36 dB reverb/noise floor from swamping 0 dB drums)
+    abs_floor_200 = 1.0 / (1.0 + np.exp(-np.clip((rms_db_200 - (-44.0)) / 3.5, -30.0, 30.0)))
     log_mel = np.log1p(np.float32(28.0) * raw_proj[:, :20]).astype(np.float64)
     d1 = np.maximum(0.0, np.diff(log_mel, axis=0, prepend=log_mel[:1]))
     d2 = np.zeros_like(d1)
     if n_200 > 2:
         d2[2:] = 0.45 * np.maximum(0.0, log_mel[2:] - log_mel[:-2])
-    mel_flux = np.maximum(d1, d2)
+    mel_flux = np.maximum(d1, d2) * abs_floor_200[:, None]
 
     # 20 log-spaced bands from 40..11500 Hz: [4:9] ~ 125..530 Hz, [9:15] ~ 530..2900 Hz, [15:20] ~ 2900..11500 Hz
     raw_lowmid = np.mean(mel_flux[:, 4:9], axis=1)
@@ -553,9 +628,7 @@ def _extract_200_and_50hz_streams(
     raw_chroma = np.zeros(n_200, dtype=np.float64)
     if n_200 >= 7:
         raw_chroma[3:-3] = np.maximum(0.0, 1.0 - np.sum(chr_norm[:, :-6] * chr_norm[:, 6:], axis=0))
-    peak_db_c = float(np.percentile(rms_db_200, 92)) if rms_db_200.size > 0 else -60.0
-    chr_amp_gate = 1.0 / (1.0 + np.exp(-np.clip((rms_db_200 - (peak_db_c - 17.0)) / 3.5, -30.0, 30.0)))
-    raw_chroma = raw_chroma * chr_amp_gate
+    raw_chroma *= abs_floor_200
 
     # Correlate sharp high-band click onset vs sub-bass energy arrival for true Disperser lag detection
     disp_sub_probe = np.maximum(0.0, norm_sub - ndimage.uniform_filter1d(norm_sub, size=max(5, int(round(0.20 * actual_fps)))))
@@ -583,7 +656,7 @@ def _extract_200_and_50hz_streams(
     tatum_fine = _to_poisson_density(act_fine, actual_fps, 0.14, 0.0065)
 
     pulse_active, sigma_pcenter = _estimate_pulse_active_and_sigma(
-        s_sub_corr, s_lowmid, s_mid, s_high, s_chroma, rms_db_200, actual_fps
+        s_sub_corr, s_lowmid, s_mid, s_high, s_chroma, raw_proj, disp_lag_s, rms_db_200, abs_floor_200, actual_fps
     )
     return (
         times_200,

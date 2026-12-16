@@ -11,7 +11,7 @@ meters, and <55 ms fast rolls vs five adversarial confetti distractors).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 from typing import Any
 
@@ -39,6 +39,9 @@ from .synth_dsp import (
     synth_soft_pad_chord,
 )
 from .synth_regimes_ext import (
+    gen_granular_shimmer_ambient_breaks,
+    gen_pure_lowband_pitch_glides,
+    gen_quiet_foreground_soft_sweeps,
     gen_spoken_and_ambient_breaks,
     gen_weak_transient_orchestral_and_foley,
 )
@@ -53,6 +56,22 @@ SYNTH_REGIMES: tuple[str, ...] = (
     "break_and_formant_negatives",
     "spoken_and_ambient_breaks",
     "weak_transient_orchestral_and_foley",
+    "quiet_foreground_soft_sweeps",
+    "pure_lowband_pitch_glides",
+    "granular_shimmer_ambient_breaks",
+)
+
+# Active regimes that do not natively synthesize Disperser; randomly augmented so disp_lag_s generalizes across all timbres
+_CROSS_REGIME_DISPERSER_NAMES: frozenset[str] = frozenset(
+    {
+        "drumless_strings_pads",
+        "drumless_flute_guitar",
+        "jazz_piano_tuplets",
+        "tempo_ramp_odd_meter",
+        "fast_rolls_vs_distractors",
+        "weak_transient_orchestral_and_foley",
+        "quiet_foreground_soft_sweeps",
+    }
 )
 
 
@@ -84,6 +103,7 @@ class SynthTargetBundle:
     bar_phase_50: np.ndarray  # (T50,) float32
     bar_index_50: np.ndarray  # (T50,) int64
     bar_mask_50: np.ndarray  # (T50,) float32
+    non_musical_break_mask: np.ndarray | None = None  # (T200,) float32
 
 
 def _empty_events() -> dict[str, list[Any]]:
@@ -154,6 +174,7 @@ def _build_bundle(
     *,
     pulse_sigma_frames: float = TARGET_PULSE_SIGMA_FRAMES_200,
     tatum_sigma_frames: float = TARGET_TATUM_SIGMA_FRAMES_200,
+    suppress_break_onsets: bool = True,
 ) -> SynthTargetBundle:
     t200 = max(4, int(math.ceil(duration_s * FPS_200)))
     t400 = t200 * 2
@@ -188,6 +209,7 @@ def _build_bundle(
     sig_act = float(np.clip(sigma_val, 0.006, 0.042))
     sig_brk = max(0.036, sig_act)
     sigma_arr = np.where(pulse_active > 0.5, sig_act, sig_brk).astype(np.float32)
+    non_mus_brk = ((pulse_active < 0.1).astype(np.float32) if suppress_break_onsets else np.zeros(t200, dtype=np.float32))
     return SynthTargetBundle(
         regime=regime,
         audio_stereo=buf,
@@ -219,6 +241,7 @@ def _build_bundle(
         bar_phase_50=bar_phase,
         bar_index_50=bar_idx,
         bar_mask_50=bar_mask,
+        non_musical_break_mask=non_mus_brk,
     )
 
 
@@ -707,7 +730,25 @@ def generate_synthetic_clip(
         "weak_transient_orchestral_and_foley": lambda r, d, s: gen_weak_transient_orchestral_and_foley(
             r, d, s, _build_bundle, _empty_events
         ),
+        "quiet_foreground_soft_sweeps": lambda r, d, s: gen_quiet_foreground_soft_sweeps(
+            r, d, s, _build_bundle, _empty_events
+        ),
+        "pure_lowband_pitch_glides": lambda r, d, s: gen_pure_lowband_pitch_glides(
+            r, d, s, _build_bundle, _empty_events
+        ),
+        "granular_shimmer_ambient_breaks": lambda r, d, s: gen_granular_shimmer_ambient_breaks(
+            r, d, s, _build_bundle, _empty_events
+        ),
     }
     if chosen not in dispatch:
         raise ValueError(f"Unknown synthetic regime {chosen!r}; expected one of {SYNTH_REGIMES}")
-    return dispatch[chosen](rng, float(duration_s), int(sr))
+    bundle = dispatch[chosen](rng, float(duration_s), int(sr))
+    if chosen in _CROSS_REGIME_DISPERSER_NAMES and float(np.max(bundle.disp_lag_s)) <= 1e-6 and rng.random() < 0.24:
+        wet, lag_s = apply_disperser_stereo(bundle.audio_stereo, bundle.sr, rng, min_lag_ms=22.0, max_lag_ms=105.0)
+        bundle = replace(
+            bundle,
+            audio_stereo=wet,
+            disp_lag_s=(bundle.pulse_active * np.float32(np.clip(lag_s, 0.0, 0.145))).astype(np.float32),
+            disp_mask=np.ones_like(bundle.disp_mask),
+        )
+    return bundle

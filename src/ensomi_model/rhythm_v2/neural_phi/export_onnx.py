@@ -17,7 +17,7 @@ import onnxruntime as ort
 import torch
 from torch import Tensor, nn
 
-from .features import FEAT_DIM_200, FEAT_DIM_400, FPS_200, TARGET_SR, extract_multirate_features
+from .features import FEAT_DIM_200_V1, FPS_200, TARGET_SR, extract_multirate_features
 from .model import OUTPUT_HEAD_NAMES, PhiThetaModelConfig, PhiThetaNet
 
 
@@ -71,9 +71,13 @@ def export_phi_theta_onnx(
     cpu_model = model.to("cpu").eval()
     wrapper = _PhiThetaOnnxWrapper(cpu_model).eval()
 
+    in_dim_200 = int(cpu_model.config.in_dim_200)
+    in_dim_400 = int(cpu_model.config.in_dim_400)
+    feat_ver = "v1" if in_dim_200 == FEAT_DIM_200_V1 else "v2"
+
     dummy_t200 = 1600  # 8.0 s @ 200 Hz
-    dummy_200 = torch.randn(1, FEAT_DIM_200, dummy_t200, dtype=torch.float32)
-    dummy_400 = torch.randn(1, FEAT_DIM_400, dummy_t200 * 2, dtype=torch.float32)
+    dummy_200 = torch.randn(1, in_dim_200, dummy_t200, dtype=torch.float32)
+    dummy_400 = torch.randn(1, in_dim_400, dummy_t200 * 2, dtype=torch.float32)
 
     dynamic_axes: dict[str, dict[int, str]] = {
         "feat_200": {0: "batch", 2: "t200"},
@@ -111,8 +115,8 @@ def export_phi_theta_onnx(
     with torch.no_grad():
         for dur_s in verify_lengths_s:
             t200 = int(round(dur_s * FPS_200))
-            x200_np = rng.standard_normal((1, FEAT_DIM_200, t200), dtype=np.float32)
-            x400_np = rng.standard_normal((1, FEAT_DIM_400, t200 * 2), dtype=np.float32)
+            x200_np = rng.standard_normal((1, in_dim_200, t200), dtype=np.float32)
+            x400_np = rng.standard_normal((1, in_dim_400, t200 * 2), dtype=np.float32)
             pt_outs = cpu_model.forward_tuple(torch.from_numpy(x200_np), torch.from_numpy(x400_np))
             ort_outs = session.run(list(OUTPUT_HEAD_NAMES), {"feat_200": x200_np, "feat_400": x400_np})
             for name, pt_t, ort_a in zip(OUTPUT_HEAD_NAMES, pt_outs, ort_outs, strict=True):
@@ -126,7 +130,7 @@ def export_phi_theta_onnx(
     n_samples = int(round(benchmark_song_s * TARGET_SR))
     bench_audio = rng.standard_normal((n_samples, 2), dtype=np.float32) * 0.1
     t0 = time.perf_counter()
-    feats = extract_multirate_features(bench_audio, TARGET_SR, include_alignment_caches=True)
+    feats = extract_multirate_features(bench_audio, TARGET_SR, include_alignment_caches=True, feature_version=feat_ver)
     feat_ms = (time.perf_counter() - t0) * 1000.0
 
     # Run chunked 60 s windows (matches NeuralPhiConfig.batch_chunk_s=60.0) for fair streaming CPU timing

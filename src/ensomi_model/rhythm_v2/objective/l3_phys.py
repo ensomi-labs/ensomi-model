@@ -193,16 +193,28 @@ def _score_poisson_200(
     t0 = float(ts_sc[0])
     ev_t_arr = np.asarray(ev_t, dtype=np.float64)
     ev_aff_mat = np.asarray(ev_aff, dtype=np.float64)
-    ev_sig_arr = np.asarray(ev_sig, dtype=np.float64)
+    ev_sig_base = np.asarray(ev_sig, dtype=np.float64)
     comp = float(np.sum(ev_aff_mat))
 
+    # Consume frozen PhiEvidence v1.0 sigma_pcenter(t) proportionally to canonical beat/sub widths
+    if cache.sigma_200.shape[0] == n_sc:
+        sig_at_ev = np.clip(np.interp(ev_t_arr, ts_sc, cache.sigma_200), 0.006, 0.045)
+        ratio = sig_at_ev / max(cfg.beat_sigma_s, 1e-4)
+        sub_cap = np.where(ev_sig_base >= 0.0125, 0.045, np.minimum(0.045, 2.5 * ev_sig_base))
+        ev_sig_arr = np.clip(ev_sig_base * ratio, 0.006, sub_cap)
+    else:
+        ev_sig_arr = ev_sig_base
+
+    # Expand window radius to +-30 frames (+-150 ms) with exact discrete unit-area normalization
     centers = np.round((ev_t_arr - t0) / dt_200).astype(np.int64)
-    idx_mat = centers[:, None] + np.arange(-12, 13, dtype=np.int64)[None, :]
+    idx_mat = centers[:, None] + np.arange(-30, 31, dtype=np.int64)[None, :]
     valid = (idx_mat >= 0) & (idx_mat < n_sc)
     idx_clamped = np.clip(idx_mat, 0, n_sc - 1)
 
     z = (ts_sc[idx_clamped] - ev_t_arr[:, None]) / ev_sig_arr[:, None]
-    kern = np.where(valid, np.exp(-0.5 * z * z) / (math.sqrt(2.0 * math.pi) * ev_sig_arr[:, None]), 0.0)
+    raw_k = np.where(valid, np.exp(-0.5 * z * z), 0.0)
+    area = np.sum(raw_k, axis=1, keepdims=True) * dt_200
+    kern = np.where(area > 1e-9, raw_k / np.maximum(area, 1e-9), 0.0)
 
     lam_sig = np.zeros_like(y_200)
     flat_idx = idx_clamped.reshape(-1)
