@@ -10,7 +10,14 @@ from typing import Any
 
 import numpy as np
 
-from .curve import _compute_epoch_pchip_params, _eval_epoch_ref_curve, swing_warp
+from .curve import (
+    _compute_epoch_pchip_params,
+    _eval_epoch_int_us,
+    _eval_epoch_ref_curve,
+    _sub_offset_to_fraction,
+    _swing_warp_int,
+    swing_warp,
+)
 from .serialization import (
     RenderedBeat,
     RenderedGrammar,
@@ -120,17 +127,21 @@ def _render_pulse_epoch_beats(
     hold_act_by_q: dict[int, int] = {}
     emitted_count = 0
 
+    s_num = int(gauge.scaleNum)
+    s_den = int(gauge.scaleDen)
+    phi_num = int(phi_rat.num)
+    phi_den = int(phi_rat.den)
+    qd_beat = phi_den * s_num
+
     for q in range(q_act_lo, q_act_hi + 1):
-        q_tilde_rat = (Rational(q, 1) - phi_rat) / s_rat
-        ev_res = _eval_epoch_ref_curve(el, pchip_params, q_tilde_rat.to_float())
-        if ev_res is None:
+        qn_beat = (q * phi_den - phi_num) * s_den
+        at_us = _eval_epoch_int_us(el, pchip_params, qn_beat, qd_beat)
+        if at_us is None:
             continue
-        anchor_int, off_float, _ = ev_res
-        at_us = anchor_int + _floor_half_up(off_float)
         if not (el.rangeUs[0] <= at_us <= el.rangeUs[1]):
             continue
 
-        kf_match = kf_by_qref.get(q_tilde_rat.num) if q_tilde_rat.is_integer() else None
+        kf_match = kf_by_qref.get(qn_beat // qd_beat) if (qn_beat % qd_beat == 0) else None
         hold_q = int(kf_match.holdUs) if kf_match is not None else 0
         epoch_beats_by_q[q] = at_us
         hold_act_by_q[q] = hold_q
@@ -198,28 +209,43 @@ def _eval_micro_pos_int(
     overrides_map: dict[Rational, int],
     dwell_windows: list[tuple[int, int]],
     epoch_beat_times_set: set[int],
+    swing_params: tuple[int, int, int] | None,
     q_pos: Rational,
     apply_swing: bool,
     kind_str: str,
 ) -> int | None:
     el: L1PulseEpoch = ctx["epoch"]
     gauge: L0EpochGauge = ctx["gauge"]
-    qf = q_pos.to_float()
-    q_floor = int(math.floor(qf + 1e-11))
-    u_frac = max(0.0, qf - float(q_floor))
+    p_num = q_pos.num
+    p_den = q_pos.den
+    q_floor = p_num // p_den
 
-    if not q_pos.is_integer() and ctx["hold_by_q"].get(q_floor, 0) > 0:
+    if p_den != 1 and ctx["hold_by_q"].get(q_floor, 0) > 0:
         return None
     if q_floor > ctx["q_max_act"] or q_floor < ctx["q_min_act"] - 1:
         return None
 
-    q_warped = (float(q_floor) + swing_warp(u_frac, ms.swing)) if (apply_swing and not q_pos.is_integer()) else qf
-    q_tilde = (q_warped - gauge.phaseOffset.to_float()) / gauge.scale_float
-    ev_res = _eval_epoch_ref_curve(el, ctx["pchip_params"], q_tilde)
-    if ev_res is None:
+    if apply_swing and p_den != 1 and swing_params is not None:
+        g_sw, r_num, r_den = swing_params
+        wf_n, wf_d = _swing_warp_int(p_num - q_floor * p_den, p_den, g_sw, r_num, r_den)
+        w_num = q_floor * wf_d + wf_n
+        w_den = wf_d
+        q_tilde_f: float | None = (
+            float(q_floor) + swing_warp(float(p_num - q_floor * p_den) / float(p_den), ms.swing) - gauge.phaseOffset.to_float()
+        ) / gauge.scale_float
+    else:
+        w_num = p_num
+        w_den = p_den
+        q_tilde_f = None
+
+    phi_num = gauge.phaseOffset.num
+    phi_den = gauge.phaseOffset.den
+    qn = (w_num * phi_den - phi_num * w_den) * gauge.scaleDen
+    qd = w_den * phi_den * gauge.scaleNum
+    base_us = _eval_epoch_int_us(el, ctx["pchip_params"], qn, qd, q_tilde_f)
+    if base_us is None:
         return None
-    anchor_int, off_float, _ = ev_res
-    at_us = anchor_int + _floor_half_up(off_float) + overrides_map.get(q_pos, 0)
+    at_us = base_us + overrides_map.get(q_pos, 0)
     if not (el.rangeUs[0] <= at_us <= el.rangeUs[1]):
         return None
     if ms.clipRangeUs is not None and not (ms.clipRangeUs[0] <= at_us <= ms.clipRangeUs[1]):
@@ -412,10 +438,17 @@ def _render_grammar_unchecked(doc: RhythmGrammarDocument) -> RenderedGrammar:
             (int(kf.atUs), int(kf.atUs) + int(kf.holdUs)) for kf in el_ep.keyframes if int(kf.holdUs) > 0
         ]
         epoch_beat_times_set = set(ctx["beats_by_q"].values())
+        swing_params: tuple[int, int, int] | None = None
+        if ms.swing is not None:
+            g_sw = int(ms.swing.gridDiv)
+            if g_sw < 1:
+                raise IRValidationError(f"Invalid swing gridDiv: {g_sw}")
+            r_sw = _sub_offset_to_fraction(ms.swing.ratio)
+            swing_params = (g_sw, r_sw.numerator, r_sw.denominator)
 
         def _eval_fn(q_pos: Rational, apply_swing: bool, kind_str: str = "sub") -> int | None:
             return _eval_micro_pos_int(
-                ms, ctx, overrides_map, dwell_windows, epoch_beat_times_set, q_pos, apply_swing, kind_str
+                ms, ctx, overrides_map, dwell_windows, epoch_beat_times_set, swing_params, q_pos, apply_swing, kind_str
             )
 
         _emit_micro_subdivisions_int(ms, ctx, sr, _eval_fn, all_micro)

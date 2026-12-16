@@ -9,7 +9,14 @@ import copy
 from fractions import Fraction
 import math
 
-from .curve import _compute_epoch_pchip_params, _eval_epoch_ref_curve, _interval_dy_us, eval_hermite_deriv
+from .curve import (
+    _clamp_sub_us_offset,
+    _compute_epoch_pchip_params,
+    _eval_epoch_ref_curve,
+    _exact_linear_eval,
+    _interval_dy_us,
+    eval_hermite_deriv,
+)
 from .render import _active_q_bounds, _render_grammar_unchecked
 from .serialization import RhythmGrammarDocument
 from .types import (
@@ -61,8 +68,13 @@ def _reconcile_micro_span_to_reference(
     tmp_rend = _render_grammar_unchecked(tmp_doc)
     kf_active_qs = {Rational(kf.qRef, 1) * gauge.scale_ratio + gauge.phaseOffset for kf in ep.keyframes}
     existing_ov = {ms.qStart + ov.qOffset: ov for ov in ms.microOverrides}
+    seen_qs: set[tuple[int, int]] = set()
     for tm in tmp_rend.microEvents:
         qr = tm.qRational
+        q_key = (qr.num, qr.den)
+        if q_key in seen_qs:
+            continue
+        seen_qs.add(q_key)
         if qr in ref_events_by_q and not qr.is_integer() and qr not in kf_active_qs and (ms.qStart <= qr < ms.qEnd):
             diff = int(ref_events_by_q[qr]) - int(tm.atUs)
             if diff != 0:
@@ -72,71 +84,6 @@ def _reconcile_micro_span_to_reference(
                     ov_new = MicroOverride(qOffset=qr - ms.qStart, deltaUs=diff)
                     ms.microOverrides.append(ov_new)
                     existing_ov[qr] = ov_new
-
-
-_MAX_SUB_US_OFFSET = math.nextafter(1.0, 0.0) - 0.5
-
-
-def _sub_offset_to_fraction(sub_us: float) -> Fraction:
-    """Recover exact rational sub-us offset when IEEE-754 float64 round-trips losslessly."""
-    val = float(sub_us)
-    if val == 0.0:
-        return Fraction(0, 1)
-    cand = Fraction(val).limit_denominator()
-    return cand if float(cand) == val else Fraction(val)
-
-
-def _clamp_sub_us_offset(sub_off: float) -> float:
-    if sub_off > _MAX_SUB_US_OFFSET:
-        return _MAX_SUB_US_OFFSET
-    if sub_off < -0.5:
-        return -0.5
-    return 0.0 if sub_off == 0.0 else sub_off
-
-
-def _exact_linear_sub_us_offset(
-    epoch: L1PulseEpoch,
-    q_tilde: Rational,
-    rounded_off: int,
-) -> float | None:
-    """Compute exact subUsOffset relative to rounded_off on linear spans without float64 cancellation."""
-    kfs = epoch.keyframes
-    if not kfs:
-        return None
-    q_frac = Fraction(q_tilde.num, q_tilde.den)
-    if q_tilde.is_integer():
-        q_int = q_tilde.num
-        for kf in kfs:
-            if kf.qRef == q_int:
-                off = _sub_offset_to_fraction(kf.subUsOffset)
-                return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
-
-    if q_frac < kfs[0].qRef:
-        if epoch.headBeatSpanUs is None:
-            return None
-        kf0 = kfs[0]
-        off = _sub_offset_to_fraction(kf0.subUsOffset) + (q_frac - kf0.qRef) * int(epoch.headBeatSpanUs)
-        return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
-
-    if q_frac > kfs[-1].qRef:
-        if epoch.tailBeatSpanUs is None:
-            return None
-        kfl = kfs[-1]
-        off = _sub_offset_to_fraction(kfl.subUsOffset) + (q_frac - kfl.qRef) * int(epoch.tailBeatSpanUs)
-        return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
-
-    for idx in range(len(kfs) - 1):
-        kf0, kf1 = kfs[idx], kfs[idx + 1]
-        if kf0.qRef <= q_frac <= kf1.qRef:
-            if kf0.interpToNext != "linear":
-                return None
-            int_dt = int(kf1.atUs) - (int(kf0.atUs) + int(kf0.holdUs))
-            sub0 = _sub_offset_to_fraction(kf0.subUsOffset)
-            sub1 = _sub_offset_to_fraction(kf1.subUsOffset)
-            alpha = (q_frac - kf0.qRef) / (kf1.qRef - kf0.qRef)
-            off = sub0 + alpha * (Fraction(int_dt, 1) + (sub1 - sub0))
-            return _clamp_sub_us_offset(float(off - Fraction(rounded_off, 1)))
-    return None
 
 
 def _evaluate_active_beats_on_gauge(
@@ -157,12 +104,16 @@ def _evaluate_active_beats_on_gauge(
         if ev_res is None:
             continue
         anchor_int, off_float, drv = ev_res
-        rounded_off = _floor_half_up(off_float)
-        at_us = anchor_int + rounded_off
+        exact_lin = _exact_linear_eval(epoch, Fraction(q_tilde_rat.num, q_tilde_rat.den))
+        if exact_lin is not None:
+            at_us = exact_lin[0] + exact_lin[1]
+            sub_off = exact_lin[2]
+        else:
+            rounded_off = _floor_half_up(off_float)
+            at_us = anchor_int + rounded_off
+            sub_off = _clamp_sub_us_offset(float(off_float - float(rounded_off)))
         if not (epoch.rangeUs[0] <= at_us <= epoch.rangeUs[1]):
             continue
-        exact_sub = _exact_linear_sub_us_offset(epoch, q_tilde_rat, rounded_off)
-        sub_off = exact_sub if exact_sub is not None else _clamp_sub_us_offset(float(off_float - float(rounded_off)))
         orig_kf = kf_by_qref.get(q_tilde_rat.num) if q_tilde_rat.is_integer() else None
         active_eval[q] = (at_us, sub_off, drv, orig_kf)
     return active_eval
@@ -383,13 +334,18 @@ def _restrict_epoch_keyframes(
         if ev is None:
             raise IRValidationError(f"Cannot evaluate q={q_val} on '{orig_ep.id}'")
         anchor_int, off_float, _ = ev
-        rounded_off = _floor_half_up(off_float)
         host_k = _find_host_interval(q_val, q_val)
-        exact_sub = _exact_linear_sub_us_offset(orig_ep, Rational(q_val, 1), rounded_off)
-        sub_off = exact_sub if exact_sub is not None else _clamp_sub_us_offset(float(off_float - float(rounded_off)))
+        exact_lin = _exact_linear_eval(orig_ep, Fraction(q_val, 1))
+        if exact_lin is not None:
+            at_us_val = exact_lin[0] + exact_lin[1]
+            sub_off = exact_lin[2]
+        else:
+            rounded_off = _floor_half_up(off_float)
+            at_us_val = anchor_int + rounded_off
+            sub_off = _clamp_sub_us_offset(float(off_float - float(rounded_off)))
         kf_by_q[q_val] = L1BeatKeyframe(
             qRef=q_val,
-            atUs=anchor_int + rounded_off,
+            atUs=at_us_val,
             holdUs=0,
             interpToNext=orig_kfs[host_k].interpToNext,
             rampSkew=0.0,

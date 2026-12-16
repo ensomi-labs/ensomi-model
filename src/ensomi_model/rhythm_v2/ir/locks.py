@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+from fractions import Fraction
 import math
 from typing import Any
 
@@ -15,7 +16,7 @@ from .canonicalize import (
     _reconcile_micro_span_to_reference,
     _restrict_epoch_keyframes,
 )
-from .curve import _compute_epoch_pchip_params, _eval_epoch_ref_curve
+from .curve import _compute_epoch_pchip_params, _eval_epoch_ref_curve, _exact_linear_eval
 from .invariants import check_invariants
 from .render import render_grammar
 from .serialization import L3KeepLock, RenderedGrammar, RhythmGrammarDocument
@@ -382,7 +383,6 @@ def _reattach_enclosed_sub_epochs(
     emit_left_break: bool,
     emit_right_break: bool,
     attached_ms: list[L2MicroSpan],
-    layers: tuple[str, ...],
     kid: str,
     new_timeline: list[L1TimelineElement],
     new_gauges: dict[str, L0EpochGauge],
@@ -420,15 +420,14 @@ def _reattach_enclosed_sub_epochs(
                 target_clip = (ep_keep.rangeUs[1] + 1, sep.rangeUs[1])
             eff_clip = _intersect_clip_range(ms.clipRangeUs, target_clip)
             if eff_clip[0] <= eff_clip[1]:
-                if role != "keep" or "micro" in layers:
-                    ref_ms = {
-                        m.qRational: m.atUs
-                        for m in before_rendered.microEvents
-                        if m.microSpanId == ms.id and eff_clip[0] <= m.atUs <= eff_clip[1]
-                    }
-                    _reconcile_micro_span_to_reference(
-                        sep, new_gauges[sep.id], ms_copy, ref_ms, doc.durationUs, doc.sampleRateHz
-                    )
+                ref_ms = {
+                    m.qRational: m.atUs
+                    for m in before_rendered.microEvents
+                    if m.microSpanId == ms.id and eff_clip[0] <= m.atUs <= eff_clip[1]
+                }
+                _reconcile_micro_span_to_reference(
+                    sep, new_gauges[sep.id], ms_copy, ref_ms, doc.durationUs, doc.sampleRateHz
+                )
                 ms_copy.clipRangeUs = eff_clip
                 out_ms.append(ms_copy)
 
@@ -496,7 +495,8 @@ def _process_pulse_epoch_for_keep(
     for q in range(ep.keyframes[0].qRef, ep.keyframes[-1].qRef + 1):
         ev = _eval_epoch_ref_curve(ep, orig_pchip, float(q))
         if ev is not None:
-            tu = ev[0] + _floor_half_up(ev[1])
+            exact_lin = _exact_linear_eval(ep, Fraction(q, 1))
+            tu = (exact_lin[0] + exact_lin[1]) if exact_lin is not None else (ev[0] + _floor_half_up(ev[1]))
             if ep.rangeUs[0] <= tu <= ep.rangeUs[1]:
                 beat_t_by_q[q] = tu
                 beat_deriv_by_q[q] = ev[2]
@@ -564,13 +564,114 @@ def _process_pulse_epoch_for_keep(
         emit_left_break,
         emit_right_break,
         attached_ms,
-        layers,
         kid,
         new_timeline,
         new_gauges,
         new_micro_spans,
     )
     return out_ms, left_bnd_slope, right_bnd_slope
+
+
+def _slice_keep_lock(
+    base: L3KeepLock,
+    kid: str,
+    r_lo: int,
+    r_hi: int,
+    rendered: RenderedGrammar,
+    left_slope: float | None,
+    right_slope: float | None,
+) -> L3KeepLock:
+    eb = tuple(b.atUs for b in rendered.beats if r_lo <= b.atUs <= r_hi)
+    em = tuple((m.atUs, m.kind) for m in rendered.microEvents if r_lo <= m.atUs <= r_hi) if "micro" in base.verifiedLayers else None
+    return L3KeepLock(
+        id=kid, rangeUs=(r_lo, r_hi), stage=base.stage, verifiedLayers=base.verifiedLayers,
+        uncertaintyUs=base.uncertaintyUs, validity=base.validity,
+        leftBoundarySlopeUsPerBeat=left_slope, rightBoundarySlopeUsPerBeat=right_slope,
+        expectedBeatTimesUs=eb, expectedMicroTimesUs=em,
+    )
+
+
+def _reconcile_keep_locks_partition(
+    doc: RhythmGrammarDocument,
+    before_rendered: RenderedGrammar,
+    new_lock: L3KeepLock,
+) -> None:
+    """Enforce disjoint, coalesced, latest-wins `L3KeepLock` partition and rebind timeline tags."""
+    lo, hi = int(new_lock.rangeUs[0]), int(new_lock.rangeUs[1])
+    surviving: list[L3KeepLock] = []
+    for kl in doc.l3HardLocks.keepLocks:
+        k_lo, k_hi = int(kl.rangeUs[0]), int(kl.rangeUs[1])
+        if k_hi <= lo or k_lo >= hi:
+            surviving.append(kl)
+            continue
+        if k_lo < lo:
+            surviving.append(_slice_keep_lock(kl, f"{kl.id}_l_{k_lo}_{lo}", k_lo, lo, before_rendered, kl.leftBoundarySlopeUsPerBeat, None))
+        if hi < k_hi:
+            surviving.append(_slice_keep_lock(kl, f"{kl.id}_r_{hi}_{k_hi}", hi, k_hi, before_rendered, None, kl.rightBoundarySlopeUsPerBeat))
+
+    surviving.append(new_lock)
+    surviving.sort(key=lambda k: (int(k.rangeUs[0]), int(k.rangeUs[1]), k.id))
+
+    coalesced: list[L3KeepLock] = []
+    for kl in surviving:
+        if (
+            coalesced
+            and int(coalesced[-1].rangeUs[1]) == int(kl.rangeUs[0])
+            and coalesced[-1].verifiedLayers == kl.verifiedLayers
+            and coalesced[-1].stage == kl.stage
+            and coalesced[-1].validity == kl.validity
+        ):
+            prev = coalesced[-1]
+            coalesced[-1] = _slice_keep_lock(
+                prev, prev.id, int(prev.rangeUs[0]), int(kl.rangeUs[1]), before_rendered,
+                prev.leftBoundarySlopeUsPerBeat, kl.rightBoundarySlopeUsPerBeat,
+            )
+        else:
+            coalesced.append(kl)
+
+    doc.l3HardLocks.keepLocks = coalesced
+    valid_ids = {kl.id for kl in coalesced}
+    for el in doc.l1Timeline:
+        if el.lockedByKeepSpanId is None or el.lockedByKeepSpanId in valid_ids:
+            continue
+        r_lo, r_hi = (int(el.atUs), int(el.atUs)) if isinstance(el, L1StandaloneBeat) else (int(el.rangeUs[0]), int(el.rangeUs[1]))
+        hit = next((k.id for k in coalesced if int(k.rangeUs[0]) <= r_lo and r_hi <= int(k.rangeUs[1])), None)
+        el.lockedByKeepSpanId = hit or next((k.id for k in coalesced if int(k.rangeUs[0]) < r_hi and int(k.rangeUs[1]) > r_lo), None)
+
+
+def _split_existing_locked_epoch_if_mixed(
+    doc: RhythmGrammarDocument,
+    before_rendered: RenderedGrammar,
+    el: L1PulseEpoch,
+    lo: int,
+    hi: int,
+    layers: tuple[str, ...],
+    kid: str,
+    prior_keep: L3KeepLock | None,
+    prev_locked_spans: list[tuple[int, int]],
+    new_timeline: list[L1TimelineElement],
+    new_gauges: dict[str, L0EpochGauge],
+    new_micro_spans: list[L2MicroSpan],
+) -> tuple[list[L2MicroSpan], float | None, float | None]:
+    prior_layers = prior_keep.verifiedLayers if prior_keep is not None else layers
+    strictly_partial = (el.rangeUs[0] < lo < el.rangeUs[1]) or (el.rangeUs[0] < hi < el.rangeUs[1])
+    if strictly_partial and prior_layers != layers:
+        prior_kid = el.lockedByKeepSpanId
+        el_unlocked = copy.deepcopy(el)
+        el_unlocked.lockedByKeepSpanId = None
+        before_len = len(new_timeline)
+        out_ms, lbs, rbs = _process_pulse_epoch_for_keep(
+            doc, before_rendered, el_unlocked, lo, hi, layers, kid, prev_locked_spans, new_timeline, new_gauges, new_micro_spans
+        )
+        for added_el in new_timeline[before_len:]:
+            if added_el.lockedByKeepSpanId is None:
+                added_el.lockedByKeepSpanId = prior_kid
+        return out_ms, lbs, rbs
+    c_el = copy.deepcopy(el)
+    if lo <= c_el.rangeUs[0] and c_el.rangeUs[1] <= hi:
+        c_el.lockedByKeepSpanId = kid
+    new_timeline.append(c_el)
+    return new_micro_spans, None, None
 
 
 def lock_keep_span(
@@ -584,13 +685,12 @@ def lock_keep_span(
     validity: str = "valid",
     keep_id: str | None = None,
 ) -> RhythmGrammarDocument | dict[str, Any]:
-    """Lock [start_us, end_us] as an L3KeepLock with exact 0 us invariance, 0 shattering, and 0 exterior over-lock."""
+    """Lock [start_us, end_us] as an L3KeepLock with exact 0 us invariance, disjoint coalescing, and latest-wins layers."""
     is_raw_dict = isinstance(doc_or_dict, dict)
     doc = RhythmGrammarDocument.from_dict(doc_or_dict)
     before_rendered = render_grammar(doc)
 
-    lo, hi = int(start_us), int(end_us)
-    dur = int(doc.durationUs)
+    lo, hi, dur = int(start_us), int(end_us), int(doc.durationUs)
     if not (0 <= lo < hi <= dur):
         raise IRValidationError(f"Keep range [{lo}, {hi}] out of [0, {dur}]")
     if stage not in VALID_STAGES:
@@ -599,16 +699,15 @@ def lock_keep_span(
     if not layers or any(x not in VALID_VERIFIED_LAYERS for x in layers):
         raise IRValidationError(f"Invalid verified_layers: {verified_layers!r}")
 
-    kid = keep_id or f"keep_{len(doc.l3HardLocks.keepLocks) + 1}_{lo}_{hi}"
+    existing_ids = {kl.id for kl in doc.l3HardLocks.keepLocks}
+    seq = len(doc.l3HardLocks.keepLocks) + 1
+    kid = keep_id or f"keep_{seq}_{lo}_{hi}"
+    while keep_id is None and kid in existing_ids:
+        seq += 1
+        kid = f"keep_{seq}_{lo}_{hi}"
+
+    prev_keep_by_id = {kl.id: kl for kl in doc.l3HardLocks.keepLocks}
     prev_locked_spans = [kl.rangeUs for kl in doc.l3HardLocks.keepLocks if kl.stage in VALID_STAGES]
-
-    expected_beats = tuple(b.atUs for b in before_rendered.beats if lo <= b.atUs <= hi)
-    expected_micro = (
-        tuple((m.atUs, m.kind) for m in before_rendered.microEvents if lo <= m.atUs <= hi)
-        if "micro" in layers
-        else None
-    )
-
     left_bnd_slope: float | None = None
     right_bnd_slope: float | None = None
     new_timeline: list[L1TimelineElement] = []
@@ -619,56 +718,34 @@ def lock_keep_span(
         if isinstance(el, L1BreakSpan):
             _split_break_span_for_keep(el, lo, hi, kid, new_timeline)
         elif isinstance(el, L1StandaloneBeat):
+            c = copy.deepcopy(el) if lo <= el.atUs <= hi else el
             if lo <= el.atUs <= hi:
-                c = copy.deepcopy(el)
-                if c.lockKind == "none":
-                    c.lockKind = "keep_interior"
-                c.lockedByKeepSpanId = c.lockedByKeepSpanId or kid
-                new_timeline.append(c)
-            else:
-                new_timeline.append(el)
-        elif el.rangeUs[1] <= lo or el.rangeUs[0] >= hi or el.lockedByKeepSpanId is not None:
+                c.lockKind = "keep_interior" if c.lockKind == "none" else c.lockKind
+                c.lockedByKeepSpanId = kid
+            new_timeline.append(c)
+        elif el.rangeUs[1] <= lo or el.rangeUs[0] >= hi:
             new_timeline.append(el)
+        elif el.lockedByKeepSpanId is not None:
+            new_micro_spans, lbs, rbs = _split_existing_locked_epoch_if_mixed(
+                doc, before_rendered, el, lo, hi, layers, kid, prev_keep_by_id.get(el.lockedByKeepSpanId),
+                prev_locked_spans, new_timeline, new_gauges, new_micro_spans,
+            )
+            left_bnd_slope = lbs if lbs is not None else left_bnd_slope
+            right_bnd_slope = rbs if rbs is not None else right_bnd_slope
         else:
             new_micro_spans, lbs, rbs = _process_pulse_epoch_for_keep(
-                doc,
-                before_rendered,
-                el,
-                lo,
-                hi,
-                layers,
-                kid,
-                prev_locked_spans,
-                new_timeline,
-                new_gauges,
-                new_micro_spans,
+                doc, before_rendered, el, lo, hi, layers, kid, prev_locked_spans, new_timeline, new_gauges, new_micro_spans
             )
-            if lbs is not None:
-                left_bnd_slope = lbs
-            if rbs is not None:
-                right_bnd_slope = rbs
+            left_bnd_slope = lbs if lbs is not None else left_bnd_slope
+            right_bnd_slope = rbs if rbs is not None else right_bnd_slope
 
-    doc.l1Timeline = new_timeline
-    doc.l0Gauges = new_gauges
-    doc.l2MicroSpans = new_micro_spans
-    doc.l3HardLocks.keepLocks.append(
-        L3KeepLock(
-            id=kid,
-            rangeUs=(lo, hi),
-            stage=stage,
-            verifiedLayers=layers,
-            uncertaintyUs=int(uncertainty_us),
-            validity=validity,
-            leftBoundarySlopeUsPerBeat=left_bnd_slope,
-            rightBoundarySlopeUsPerBeat=right_bnd_slope,
-            expectedBeatTimesUs=expected_beats,
-            expectedMicroTimesUs=expected_micro,
-        )
-    )
+    doc.l1Timeline, doc.l0Gauges, doc.l2MicroSpans = new_timeline, new_gauges, new_micro_spans
+    seed_kl = L3KeepLock(id=kid, rangeUs=(lo, hi), stage=stage, verifiedLayers=layers, uncertaintyUs=int(uncertainty_us), validity=validity)
+    new_lock = _slice_keep_lock(seed_kl, kid, lo, hi, before_rendered, left_bnd_slope, right_bnd_slope)
+    _reconcile_keep_locks_partition(doc, before_rendered, new_lock)
     _apply_full_coverage_keep_postpass(doc, kid)
 
     inv = check_invariants(doc_or_dict, doc, check_shift_us=None)
     if not inv["ok"]:
         raise IRValidationError(f"lock_keep_span internal G10 invariant failure: {inv['violations']}")
-
     return doc.to_dict() if is_raw_dict else doc

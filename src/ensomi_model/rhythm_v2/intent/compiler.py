@@ -43,11 +43,16 @@ def _merge_keep_locks(
     doc_keeps: list[L3KeepLock],
     door_keeps: list[L3KeepLock],
 ) -> list[L3KeepLock]:
-    by_key: dict[tuple[int, int, str], L3KeepLock] = {}
-    for kl in (*doc_keeps, *door_keeps):
-        key = (int(kl.rangeUs[0]), int(kl.rangeUs[1]), str(kl.id))
-        by_key[key] = kl
-    return [by_key[k] for k in sorted(by_key.keys())]
+    """Merge document and door Keep locks with authoritative latest-wins door precedence on overlap."""
+    if not door_keeps:
+        return sorted(doc_keeps, key=lambda kl: (int(kl.rangeUs[0]), int(kl.rangeUs[1]), str(kl.id)))
+    merged: list[L3KeepLock] = []
+    for dk in doc_keeps:
+        d_lo, d_hi = int(dk.rangeUs[0]), int(dk.rangeUs[1])
+        if not any(int(lk.rangeUs[0]) < d_hi and int(lk.rangeUs[1]) > d_lo for lk in door_keeps):
+            merged.append(dk)
+    merged.extend(door_keeps)
+    return sorted(merged, key=lambda kl: (int(kl.rangeUs[0]), int(kl.rangeUs[1]), str(kl.id)))
 
 
 def _find_structural_boundary_near(

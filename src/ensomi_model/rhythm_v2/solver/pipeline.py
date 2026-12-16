@@ -45,14 +45,14 @@ def _compute_proposal_signature_and_label(
     doc: RhythmGrammarDocument,
     scope_us: tuple[int, int],
     primary_clock: ClockHypothesis | None,
-) -> tuple[str, str, ClockHypothesis | None]:
-    """Compute a structural `(BPM, meter, topology, l2_substrate)` diversity signature and readable label."""
+) -> tuple[str, str, str, ClockHypothesis | None]:
+    """Compute L2-aware `sig_key`, macro-only `macro_sig`, readable label, and inferred clock."""
     lo_us, hi_us = scope_us
     rend = _render_grammar_unchecked(doc)
     beats_in = [b for b in rend.beats if lo_us <= b.atUs <= hi_us]
 
     if not beats_in:
-        return "break_only", "Break / Beatless Span", None
+        return "break_only", "break_only", "Break / Beatless Span", None
 
     by_ep: dict[str, list[int]] = {}
     for b in beats_in:
@@ -78,29 +78,47 @@ def _compute_proposal_signature_and_label(
     bpm_bucket = int(round(math.log(max(bpm_med, 10.0)) / 0.025))
 
     ep_divs: set[int] = set()
-    has_swing = False
-    has_tuplet = False
+    ep_groupings: set[str] = set()
+    swing_buckets: set[str] = set()
+    tuplet_tags: set[str] = set()
     for ms in doc.l2MicroSpans:
         if ms.epochId not in by_ep:
             continue
+        if ms.clipRangeUs is not None and (ms.clipRangeUs[1] < lo_us or ms.clipRangeUs[0] > hi_us):
+            continue
         if ms.grouping is not None:
-            ep_divs.add(int(ms.grouping.baseDivision))
+            ep_groupings.add(f"{int(ms.grouping.baseDivision)}:{'+'.join(str(int(s)) for s in ms.grouping.steps)}")
         else:
             ep_divs.update(int(d) for d in ms.divisions if int(d) > 1)
         if ms.swing is not None and abs(float(ms.swing.ratio) - 0.50) > 1e-3:
-            has_swing = True
-        if ms.spanTuplets:
-            has_tuplet = True
+            swing_buckets.add(f"{int(ms.swing.gridDiv)}@{int(round(float(ms.swing.ratio) * 100.0))}")
+        for tup in ms.spanTuplets:
+            sb = tup.spanBeats
+            sb_str = f"{sb.num}/{sb.den}" if hasattr(sb, "num") else str(sb)
+            tuplet_tags.add(f"{sb_str}:{int(tup.count)}")
 
     topo_tag = "ramp" if is_ramp else "steady"
-    sig_key = f"b{bpm_bucket}_m{m_num}x{m_den}_{topo_tag}"
+    macro_sig = f"b{bpm_bucket}_m{m_num}x{m_den}_{topo_tag}"
+    l2_sig_parts: list[str] = []
+    if ep_divs:
+        l2_sig_parts.append(f"d{'_'.join(str(d) for d in sorted(ep_divs))}")
+    if ep_groupings:
+        l2_sig_parts.append(f"g{'_'.join(sorted(ep_groupings))}")
+    if swing_buckets:
+        l2_sig_parts.append(f"sw{'_'.join(sorted(swing_buckets))}")
+    if tuplet_tags:
+        l2_sig_parts.append(f"tp{'_'.join(sorted(tuplet_tags))}")
+    l2_sig = "_".join(l2_sig_parts) if l2_sig_parts else "l1only"
+    sig_key = f"{macro_sig}__{l2_sig}"
 
     l2_parts: list[str] = []
     if ep_divs:
         l2_parts.append(f"div={sorted(ep_divs)}")
-    if has_swing:
+    if ep_groupings:
+        l2_parts.append(f"grp={','.join(sorted(ep_groupings))}")
+    if swing_buckets:
         l2_parts.append("swing")
-    if has_tuplet:
+    if tuplet_tags:
         l2_parts.append("tuplet")
     l2_suffix = f" ({', '.join(l2_parts)})" if l2_parts else ""
     label = f"{bpm_med:.1f} BPM {m_num}/{m_den}{l2_suffix}" if not is_ramp else f"Var {bpm_med:.1f} BPM {m_num}/{m_den}{l2_suffix}"
@@ -117,7 +135,7 @@ def _compute_proposal_signature_and_label(
             meter_denominator=m_den,
             source="decoded_epoch",
         )
-    return sig_key, label, inferred_clock
+    return sig_key, macro_sig, label, inferred_clock
 
 
 def _collect_repeat_matches_if_kept(
@@ -186,27 +204,46 @@ class CompositionalSolverV2:
             config=self.config,
         )
 
-        # Select Top-K structurally diverse non-Tabu readings before Stage-3 continuous polish
+        # Select Top-K structurally diverse non-Tabu readings (Pass 1: macro-first; Pass 2: L2-diverse fill)
         banned = self.tabu_signatures | frozenset(str(s) for s in tabu_signatures)
-        selected_raw: list[tuple[RhythmGrammarDocument, L3ScoreBreakdown, ClockHypothesis | None, str, str, str]] = []
+        dedup_valid: list[tuple[RhythmGrammarDocument, L3ScoreBreakdown, ClockHypothesis | None, str, str, str, str]] = []
         seen_sigs: set[str] = set()
 
         for cand_doc, cand_sc, cand_clk, tag in reranked:
-            sig_key, label, eff_clk = _compute_proposal_signature_and_label(cand_doc, scope_us, cand_clk)
-            if sig_key in banned or sig_key in seen_sigs:
+            sig_key, macro_sig, label, eff_clk = _compute_proposal_signature_and_label(cand_doc, scope_us, cand_clk)
+            if sig_key in banned or macro_sig in banned or sig_key in seen_sigs:
                 continue
             if validate_ir(cand_doc):
                 continue
             seen_sigs.add(sig_key)
-            selected_raw.append((cand_doc, cand_sc, eff_clk, tag, sig_key, label))
+            dedup_valid.append((cand_doc, cand_sc, eff_clk, tag, sig_key, macro_sig, label))
+
+        selected_raw: list[tuple[RhythmGrammarDocument, L3ScoreBreakdown, ClockHypothesis | None, str, str, str]] = []
+        chosen_indices: set[int] = set()
+        seen_macros: set[str] = set()
+        for idx_v, (c_doc, c_sc, e_clk, c_tag, sk, m_sig, lb) in enumerate(dedup_valid):
             if len(selected_raw) >= self.config.top_k_offers:
                 break
+            if m_sig in seen_macros:
+                continue
+            seen_macros.add(m_sig)
+            chosen_indices.add(idx_v)
+            selected_raw.append((c_doc, c_sc, e_clk, c_tag, sk, lb))
+
+        if len(selected_raw) < self.config.top_k_offers:
+            for idx_v, (c_doc, c_sc, e_clk, c_tag, sk, _m_sig, lb) in enumerate(dedup_valid):
+                if len(selected_raw) >= self.config.top_k_offers:
+                    break
+                if idx_v in chosen_indices:
+                    continue
+                chosen_indices.add(idx_v)
+                selected_raw.append((c_doc, c_sc, e_clk, c_tag, sk, lb))
 
         # If every candidate was Tabu-filtered, retain the single lowest-energy valid candidate to guarantee 0 empty-offer deadlocks
         if not selected_raw and reranked:
             c_doc, c_sc, c_clk, c_tag = reranked[0]
             if not validate_ir(c_doc):
-                sk, lb, ec = _compute_proposal_signature_and_label(c_doc, scope_us, c_clk)
+                sk, _ms, lb, ec = _compute_proposal_signature_and_label(c_doc, scope_us, c_clk)
                 selected_raw.append((c_doc, c_sc, ec, c_tag, sk, lb))
 
         # Stage 3: Sparse control-knot & continuous swing polish + final strict L3Objective sort
@@ -223,7 +260,7 @@ class CompositionalSolverV2:
                 initial_score=cand_sc,
                 config=self.config,
             )
-            sig_key, label, final_clk = _compute_proposal_signature_and_label(pol_doc, scope_us, eff_clk)
+            sig_key, _macro_sig, label, final_clk = _compute_proposal_signature_and_label(pol_doc, scope_us, eff_clk)
             pid_hash = hashlib.sha256(f"{scope_us[0]}|{scope_us[1]}|{sig_key}|{tag}|{idx_p}".encode("utf-8")).hexdigest()[:10]
             polished_proposals.append(
                 Layer12Proposal(

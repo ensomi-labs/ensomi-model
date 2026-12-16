@@ -5,9 +5,174 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 
-from .types import IRValidationError, L1BeatKeyframe, L1PulseEpoch, SwingSpec
+from .types import IRValidationError, L1BeatKeyframe, L1PulseEpoch, SwingSpec, _floor_half_up
+
+_MAX_SUB_US_OFFSET = math.nextafter(1.0, 0.0) - 0.5
+
+
+def _sub_offset_to_fraction(sub_us: float) -> Fraction:
+    """Recover exact rational sub-us offset when IEEE-754 float64 round-trips losslessly."""
+    val = float(sub_us)
+    if val == 0.0:
+        return Fraction(0, 1)
+    cand = Fraction(val).limit_denominator()
+    return cand if float(cand) == val else Fraction(val)
+
+
+def _clamp_sub_us_offset(sub_off: float) -> float:
+    if sub_off > _MAX_SUB_US_OFFSET:
+        return _MAX_SUB_US_OFFSET
+    if sub_off < -0.5:
+        return -0.5
+    return 0.0 if sub_off == 0.0 else sub_off
+
+
+def _floor_half_up_fraction(r: Fraction) -> int:
+    return (2 * r.numerator + r.denominator) // (2 * r.denominator)
+
+
+def _swing_warp_int(u_num: int, u_den: int, g: int, r_num: int, r_den: int) -> tuple[int, int]:
+    """Exact rational swing warp returning `(num, den)` using pure Python ints (zero Fraction allocs)."""
+    gu_num = u_num * g
+    cell = min(g - 1, max(0, gu_num // u_den))
+    v_num = gu_num - cell * u_den
+    if v_num < 0:
+        v_num = 0
+    elif v_num > u_den:
+        v_num = u_den
+    phi_d = r_den * u_den
+    if 2 * v_num <= u_den:
+        phi_n = 2 * r_num * v_num
+    else:
+        phi_n = r_num * u_den + (r_den - r_num) * (2 * v_num - u_den)
+    return (cell * phi_d + phi_n, g * phi_d)
+
+
+def _exact_linear_eval_int(
+    epoch: L1PulseEpoch,
+    qn: int,
+    qd: int,
+) -> int | None:
+    """Exact integer microsecond evaluation on linear spans (pure int fast path, zero Fraction allocs)."""
+    kfs = epoch.keyframes
+    if not kfs:
+        return None
+
+    if qn % qd == 0:
+        q_int = qn // qd
+        for kf in kfs:
+            if kf.qRef == q_int:
+                if kf.subUsOffset == 0.0:
+                    return int(kf.atUs)
+                return int(kf.atUs) + _floor_half_up_fraction(_sub_offset_to_fraction(kf.subUsOffset))
+
+    kf_first = kfs[0]
+    if qn < kf_first.qRef * qd:
+        if epoch.headBeatSpanUs is None:
+            return None
+        if kf_first.subUsOffset == 0.0:
+            num = (qn - kf_first.qRef * qd) * int(epoch.headBeatSpanUs)
+            return int(kf_first.atUs) + (2 * num + qd) // (2 * qd)
+        off = _sub_offset_to_fraction(kf_first.subUsOffset) + (Fraction(qn, qd) - kf_first.qRef) * int(epoch.headBeatSpanUs)
+        return int(kf_first.atUs) + _floor_half_up_fraction(off)
+
+    kf_last = kfs[-1]
+    if qn > kf_last.qRef * qd:
+        if epoch.tailBeatSpanUs is None:
+            return None
+        anchor_l = int(kf_last.atUs) + int(kf_last.holdUs)
+        if kf_last.subUsOffset == 0.0:
+            num = (qn - kf_last.qRef * qd) * int(epoch.tailBeatSpanUs)
+            return anchor_l + (2 * num + qd) // (2 * qd)
+        off = _sub_offset_to_fraction(kf_last.subUsOffset) + (Fraction(qn, qd) - kf_last.qRef) * int(epoch.tailBeatSpanUs)
+        return anchor_l + _floor_half_up_fraction(off)
+
+    for idx in range(len(kfs) - 1):
+        kf0, kf1 = kfs[idx], kfs[idx + 1]
+        if kf0.qRef * qd <= qn <= kf1.qRef * qd:
+            if kf0.interpToNext != "linear":
+                return None
+            anchor = int(kf0.atUs) + int(kf0.holdUs)
+            int_dt = int(kf1.atUs) - anchor
+            dq_kf = kf1.qRef - kf0.qRef
+            if kf0.subUsOffset == 0.0 and kf1.subUsOffset == 0.0:
+                num = (qn - kf0.qRef * qd) * int_dt
+                den = qd * dq_kf
+                return anchor + (2 * num + den) // (2 * den)
+            sub0 = _sub_offset_to_fraction(kf0.subUsOffset)
+            sub1 = _sub_offset_to_fraction(kf1.subUsOffset)
+            alpha = Fraction(qn - kf0.qRef * qd, qd * dq_kf)
+            off = sub0 + alpha * (Fraction(int_dt, 1) + (sub1 - sub0))
+            return anchor + _floor_half_up_fraction(off)
+    return None
+
+
+def _exact_linear_eval(
+    epoch: L1PulseEpoch,
+    q_tilde: Fraction,
+) -> tuple[int, int, float] | None:
+    """Exact rational `(anchor_int, rounded_off, sub_off)` on linear spans (0 ULP `.5 us` tie parity)."""
+    kfs = epoch.keyframes
+    if not kfs:
+        return None
+
+    def _finalize(anchor_int: int, off_rat: Fraction) -> tuple[int, int, float]:
+        rounded_off = _floor_half_up_fraction(off_rat)
+        return (anchor_int, rounded_off, _clamp_sub_us_offset(float(off_rat - rounded_off)))
+
+    if q_tilde.denominator == 1:
+        q_int = q_tilde.numerator
+        for kf in kfs:
+            if kf.qRef == q_int:
+                return _finalize(int(kf.atUs), _sub_offset_to_fraction(kf.subUsOffset))
+
+    if q_tilde < kfs[0].qRef:
+        if epoch.headBeatSpanUs is None:
+            return None
+        kf0 = kfs[0]
+        off = _sub_offset_to_fraction(kf0.subUsOffset) + (q_tilde - kf0.qRef) * int(epoch.headBeatSpanUs)
+        return _finalize(int(kf0.atUs), off)
+
+    if q_tilde > kfs[-1].qRef:
+        if epoch.tailBeatSpanUs is None:
+            return None
+        kfl = kfs[-1]
+        off = _sub_offset_to_fraction(kfl.subUsOffset) + (q_tilde - kfl.qRef) * int(epoch.tailBeatSpanUs)
+        return _finalize(int(kfl.atUs) + int(kfl.holdUs), off)
+
+    for idx in range(len(kfs) - 1):
+        kf0, kf1 = kfs[idx], kfs[idx + 1]
+        if kf0.qRef <= q_tilde <= kf1.qRef:
+            if kf0.interpToNext != "linear":
+                return None
+            int_dt = int(kf1.atUs) - (int(kf0.atUs) + int(kf0.holdUs))
+            sub0 = _sub_offset_to_fraction(kf0.subUsOffset)
+            sub1 = _sub_offset_to_fraction(kf1.subUsOffset)
+            alpha = (q_tilde - kf0.qRef) / (kf1.qRef - kf0.qRef)
+            off = sub0 + alpha * (Fraction(int_dt, 1) + (sub1 - sub0))
+            return _finalize(int(kf0.atUs) + int(kf0.holdUs), off)
+    return None
+
+
+def _eval_epoch_int_us(
+    epoch: L1PulseEpoch,
+    pchip_params: dict[int, tuple[float, float, float, float]],
+    qn: int,
+    qd: int,
+    q_tilde_float: float | None = None,
+) -> int | None:
+    """Evaluate exact integer microsecond timestamp (pure-int exact rational on linear spans, float64 on curves)."""
+    exact_us = _exact_linear_eval_int(epoch, qn, qd)
+    if exact_us is not None:
+        return exact_us
+    qf = (float(qn) / float(qd)) if q_tilde_float is None else q_tilde_float
+    ev_res = _eval_epoch_ref_curve(epoch, pchip_params, qf)
+    if ev_res is None:
+        return None
+    return ev_res[0] + _floor_half_up(ev_res[1])
 
 
 def swing_warp(u: float, swing: SwingSpec | None) -> float:

@@ -29,6 +29,7 @@ from ..ir import (
     validate_ir,
 )
 from ..objective import L3Objective
+from .l2_decoder import is_epoch_l2_editable
 
 
 @dataclass(frozen=True)
@@ -229,9 +230,22 @@ def _polish_swing_ratios(
     prm: PolishParams,
     base_score: L3ScoreBreakdown | None,
 ) -> tuple[bool, L3ScoreBreakdown | None]:
-    """Refine unlocked `SwingSpec.ratio` parameters strictly under `L3Objective`."""
-    kept_ep_ids = {el.id for el in doc.l1Timeline if isinstance(el, L1PulseEpoch) and el.lockedByKeepSpanId is not None}
-    active_swings = [ms for ms in doc.l2MicroSpans if ms.swing is not None and ms.epochId not in kept_ep_ids]
+    """Refine L2-editable `SwingSpec.ratio` parameters strictly under `L3Objective`."""
+    lo_us, hi_us = scope_us
+    editable_eps = {
+        el.id: el for el in doc.l1Timeline if isinstance(el, L1PulseEpoch) and is_epoch_l2_editable(doc, el)
+    }
+    active_swings = [
+        ms
+        for ms in doc.l2MicroSpans
+        if ms.swing is not None
+        and ms.epochId in editable_eps
+        and (
+            (ms.clipRangeUs[0] >= lo_us and ms.clipRangeUs[1] <= hi_us)
+            if ms.clipRangeUs is not None
+            else (editable_eps[ms.epochId].rangeUs[0] >= lo_us and editable_eps[ms.epochId].rangeUs[1] <= hi_us)
+        )
+    ]
     if not active_swings:
         return False, base_score
 

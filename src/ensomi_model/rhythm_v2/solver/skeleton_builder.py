@@ -24,7 +24,9 @@ from ..ir import (
     L3HardLocks,
     MeterSpec,
     RhythmGrammarDocument,
+    eval_hermite_offset,
     lock_keep_span,
+    pchip_slopes,
     validate_ir,
 )
 
@@ -214,6 +216,156 @@ def precompute_interval_period_trajectory(
     return _estimate_short_time_period_trajectory(t200, ons, fps, config, prm)
 
 
+def _collect_segment_pins(
+    seg_lo_us: int,
+    seg_hi_us: int,
+    hard_locks: L3HardLocks,
+) -> list[tuple[int, str, str]]:
+    """Collect deduplicated `(atUs, beatId, lockKind)` pins inside `[seg_lo_us, seg_hi_us]`."""
+    raw: list[tuple[int, str, str]] = []
+    for fp in hard_locks.freePins:
+        if seg_lo_us <= int(fp.atUs) <= seg_hi_us:
+            raw.append((int(fp.atUs), str(fp.beatId), "free_pin"))
+    for cs in hard_locks.cueSnaps:
+        if seg_lo_us <= int(cs.atUs) <= seg_hi_us:
+            raw.append((int(cs.atUs), str(cs.beatId), "cue_snap"))
+    raw.sort(key=lambda x: x[0])
+    out: list[tuple[int, str, str]] = []
+    for pin in raw:
+        if not out or pin[0] > out[-1][0]:
+            out.append(pin)
+    return out
+
+
+def _build_pinned_ramp_phase(
+    t200: np.ndarray,
+    phase_raw: np.ndarray,
+    pins: list[tuple[int, str, str]],
+) -> tuple[np.ndarray, list[int]] | None:
+    """Warp integrated ramp phase monotonically so every `FreePin`/`CueSnap` lands on an exact integer beat."""
+    raw_pin_ph = [float(np.interp(float(pt) * 1e-6, t200, phase_raw)) for pt, _pid, _pk in pins]
+    u = phase_raw - raw_pin_ph[0]
+    pin_qs: list[int] = [0]
+    for i in range(1, len(pins)):
+        dt = pins[i][0] - pins[i - 1][0]
+        dq_min = max(1, int(math.ceil(float(dt) / float(MAX_UNFOLDED_PERIOD_US))))
+        dq_max = int(math.floor(float(dt) / float(MIN_UNFOLDED_PERIOD_US)))
+        if dq_min > dq_max:
+            return None
+        est_dq = max(1, int(round(raw_pin_ph[i] - raw_pin_ph[i - 1])))
+        pin_qs.append(pin_qs[-1] + max(dq_min, min(dq_max, est_dq)))
+
+    if len(pins) == 1:
+        return u, pin_qs
+
+    u_pins = np.asarray([ph - raw_pin_ph[0] for ph in raw_pin_ph], dtype=np.float64)
+    q_pins = np.asarray(pin_qs, dtype=np.float64)
+    du = np.diff(u_pins)
+    dq = np.diff(q_pins)
+    if np.any(du <= 1e-6):
+        return None
+    scales = dq / du
+    if np.any((scales < 0.35) | (scales > 2.85)):
+        return None
+
+    phase_pinned = np.interp(u, u_pins, q_pins)
+    left_mask = u < u_pins[0]
+    if bool(np.any(left_mask)):
+        phase_pinned[left_mask] = q_pins[0] + (u[left_mask] - u_pins[0]) * float(scales[0])
+    right_mask = u > u_pins[-1]
+    if bool(np.any(right_mask)):
+        phase_pinned[right_mask] = q_pins[-1] + (u[right_mask] - u_pins[-1]) * float(scales[-1])
+    return phase_pinned, pin_qs
+
+
+def _assemble_ramp_keyframes(
+    seg_lo_us: int,
+    seg_hi_us: int,
+    total_beats: int,
+    beat_ts: np.ndarray,
+    pin_by_q: dict[int, tuple[int, str, str]],
+    hard_locks: L3HardLocks,
+) -> list[L1BeatKeyframe] | None:
+    """Build sparse PCHIP ramp keyframes hitting every pin at `0 us` drift and honoring `Unbeat` & period bounds."""
+    n_knots = min(7, max(4, total_beats // 5 + 2))
+    raw_base = [int(x) for x in np.round(np.linspace(0, total_beats, n_knots))]
+    pin_qs_set = set(pin_by_q.keys())
+    kept_base = {
+        bi
+        for bi in raw_base
+        if bi in pin_qs_set or bi in (0, total_beats) or all(abs(bi - pq) > 1 for pq in pin_qs_set)
+    }
+    knot_idxs = sorted(kept_base | pin_qs_set)
+
+    raw_pts: list[tuple[int, int, str | None, str]] = []
+    for bi in knot_idxs:
+        if bi in pin_by_q:
+            pt, pid, pk = pin_by_q[bi]
+            raw_pts.append((bi, pt, pid, pk))
+        else:
+            t_u = max(seg_lo_us, min(seg_hi_us, int(round(float(beat_ts[bi]) * 1_000_000.0))))
+            raw_pts.append((bi, t_u, None, "none"))
+
+    # Prune any non-pin knot that collides with or reverses ordering against a pin knot
+    cleaned: list[tuple[int, int, str | None, str]] = []
+    for item in raw_pts:
+        bi, t_u, pid, pk = item
+        if cleaned and t_u <= cleaned[-1][1]:
+            if pid is None:
+                continue
+            if cleaned[-1][2] is None:
+                cleaned.pop()
+            else:
+                return None
+        if cleaned and t_u <= cleaned[-1][1]:
+            return None
+        cleaned.append(item)
+
+    if len(cleaned) < 3 or any(pq not in {it[0] for it in cleaned} for pq in pin_qs_set):
+        return None
+
+    kfs = [
+        L1BeatKeyframe(
+            qRef=bi,
+            atUs=t_u,
+            interpToNext="pchip" if idx_i < len(cleaned) - 1 else "linear",
+            downbeat=(idx_i == 0),
+            pinnedBeatId=pid,
+            lockKind=pk,
+        )
+        for idx_i, (bi, t_u, pid, pk) in enumerate(cleaned)
+    ]
+    for ki in range(len(kfs) - 1):
+        dq_i = kfs[ki + 1].qRef - kfs[ki].qRef
+        if dq_i <= 0 or kfs[ki + 1].atUs <= kfs[ki].atUs:
+            return None
+        mean_p = float(kfs[ki + 1].atUs - kfs[ki].atUs) / float(dq_i)
+        if not (MIN_UNFOLDED_PERIOD_US <= mean_p <= MAX_UNFOLDED_PERIOD_US):
+            return None
+
+    if hard_locks.unbeatLocks:
+        qs_f = [float(kf.qRef) for kf in kfs]
+        ys_f = [float(kf.atUs - kfs[0].atUs) for kf in kfs]
+        slopes = pchip_slopes(qs_f, ys_f)
+        for ki in range(len(kfs) - 1):
+            ka, kb = kfs[ki], kfs[ki + 1]
+            dq_i = kb.qRef - ka.qRef
+            dy_i = float(kb.atUs - ka.atUs)
+            sec_i = dy_i / float(dq_i)
+            m0 = min(max(0.0, slopes[ki]), 3.0 * sec_i)
+            m1 = min(max(0.0, slopes[ki + 1]), 3.0 * sec_i)
+            for step in range(dq_i + 1):
+                alpha = float(step) / float(dq_i)
+                if ka.interpToNext == "pchip":
+                    off_f = eval_hermite_offset(alpha, dy_i, float(dq_i), m0, m1)
+                else:
+                    off_f = dy_i * alpha
+                t_chk = ka.atUs + int(math.floor(off_f + 0.5))
+                if violates_unbeats(t_chk, hard_locks):
+                    return None
+    return kfs
+
+
 def detect_sparse_pchip_ramp_segment(
     phi: PhiEvidence,
     seg_lo_us: int,
@@ -227,11 +379,7 @@ def detect_sparse_pchip_ramp_segment(
     prm = params or RampDetectionParams()
     if (seg_hi_us - seg_lo_us) * 1e-6 < prm.min_ramp_span_s:
         return None
-    has_pin = any(seg_lo_us <= int(fp.atUs) <= seg_hi_us for fp in hard_locks.freePins) or any(
-        seg_lo_us <= int(cs.atUs) <= seg_hi_us for cs in hard_locks.cueSnaps
-    )
-    if has_pin:
-        return None
+    pins = _collect_segment_pins(seg_lo_us, seg_hi_us, hard_locks)
 
     if precomputed_traj is not None:
         wt_all, p_all = precomputed_traj
@@ -264,51 +412,41 @@ def detect_sparse_pchip_ramp_segment(
     ons_seg = phi.pulse_attack[m200].astype(np.float64) + prm.tatum_onset_blend * phi.tatum_fine[m200].astype(np.float64)
     p_interp = np.interp(t200, win_times, p_sm)
     phase_raw = np.cumsum((1.0 / fps) / np.maximum(p_interp, min_p_s))
-    best_phi0 = 0.0
-    best_on_sc = -1e9
-    for phi0 in np.linspace(0.0, 1.0, prm.phase_scan_steps, endpoint=False):
-        ph_c = phase_raw + float(phi0)
-        q_st, q_en = int(math.ceil(float(ph_c[0]))), int(math.floor(float(ph_c[-1])))
-        if q_en - q_st < prm.min_ramp_beats - 1:
-            continue
-        bts = np.interp(np.arange(q_st, q_en + 1, dtype=np.float64), ph_c, t200)
-        sc = float(np.mean(np.interp(bts, t200, ons_seg)))
-        if sc > best_on_sc:
-            best_on_sc = sc
-            best_phi0 = float(phi0)
 
-    phase_cum = phase_raw + best_phi0
-    q_first, q_last = int(math.ceil(float(phase_cum[0]))), int(math.floor(float(phase_cum[-1])))
+    pin_by_q: dict[int, tuple[int, str, str]] = {}
+    if pins:
+        pinned_res = _build_pinned_ramp_phase(t200, phase_raw, pins)
+        if pinned_res is None:
+            return None
+        phase_cum, pin_qs = pinned_res
+        q_first = min(pin_qs[0], int(math.ceil(float(phase_cum[0]))))
+        q_last = max(pin_qs[-1], int(math.floor(float(phase_cum[-1]))))
+        pin_by_q = {q_p - q_first: pin for q_p, pin in zip(pin_qs, pins)}
+    else:
+        best_phi0 = 0.0
+        best_on_sc = -1e9
+        for phi0 in np.linspace(0.0, 1.0, prm.phase_scan_steps, endpoint=False):
+            ph_c = phase_raw + float(phi0)
+            q_st, q_en = int(math.ceil(float(ph_c[0]))), int(math.floor(float(ph_c[-1])))
+            if q_en - q_st < prm.min_ramp_beats - 1:
+                continue
+            bts = np.interp(np.arange(q_st, q_en + 1, dtype=np.float64), ph_c, t200)
+            sc = float(np.mean(np.interp(bts, t200, ons_seg)))
+            if sc > best_on_sc:
+                best_on_sc = sc
+                best_phi0 = float(phi0)
+        phase_cum = phase_raw + best_phi0
+        q_first, q_last = int(math.ceil(float(phase_cum[0]))), int(math.floor(float(phase_cum[-1])))
+
     total_beats = q_last - q_first
     if total_beats < prm.min_ramp_beats:
         return None
 
     beat_qs = np.arange(0, total_beats + 1, dtype=np.int64)
     beat_ts = np.interp((beat_qs + q_first).astype(np.float64), phase_cum, t200)
-    n_knots = min(7, max(4, total_beats // 5 + 2))
-    knot_idxs = np.unique(np.round(np.linspace(0, total_beats, n_knots)).astype(np.int64))
-
-    kfs: list[L1BeatKeyframe] = []
-    for idx_i, bi in enumerate(knot_idxs):
-        t_u = max(seg_lo_us, min(seg_hi_us, int(round(float(beat_ts[int(bi)]) * 1_000_000.0))))
-        if kfs and t_u <= kfs[-1].atUs:
-            continue
-        if violates_unbeats(t_u, hard_locks):
-            return None
-        kfs.append(
-            L1BeatKeyframe(
-                qRef=int(beat_qs[int(bi)]),
-                atUs=t_u,
-                interpToNext="pchip" if idx_i < len(knot_idxs) - 1 else "linear",
-                downbeat=(idx_i == 0),
-            )
-        )
-    if len(kfs) < 3:
+    kfs = _assemble_ramp_keyframes(seg_lo_us, seg_hi_us, total_beats, beat_ts, pin_by_q, hard_locks)
+    if kfs is None:
         return None
-    for ki in range(len(kfs) - 1):
-        mean_p = float(kfs[ki + 1].atUs - kfs[ki].atUs) / float(max(1, kfs[ki + 1].qRef - kfs[ki].qRef))
-        if not (MIN_UNFOLDED_PERIOD_US <= mean_p <= MAX_UNFOLDED_PERIOD_US):
-            return None
 
     p_mid_us = max(config.min_period_us, min(config.max_period_us, int(round(float(np.median(p_sm)) * 1_000_000.0))))
     ramp_clock = ClockHypothesis(
@@ -324,16 +462,18 @@ def prepare_base_and_free_intervals(
     scope_us: tuple[int, int],
     hard_locks: L3HardLocks,
 ) -> tuple[RhythmGrammarDocument, list[tuple[int, int]]]:
-    """Materialize any unsplit `Keep` spans on `base_doc` and compute disjoint editable intervals in `scope_us`."""
+    """Materialize any unsplit or layer-updated `Keep` spans on `base_doc` and compute editable intervals in `scope_us`."""
     prepared = copy.deepcopy(base_doc)
-    existing_keep_ranges = {kl.rangeUs for kl in prepared.l3HardLocks.keepLocks}
+    existing_keep_specs = {(kl.rangeUs, tuple(kl.verifiedLayers)) for kl in prepared.l3HardLocks.keepLocks}
     for kl in hard_locks.keepLocks:
-        if kl.validity == "valid" and kl.rangeUs not in existing_keep_ranges:
+        spec = (kl.rangeUs, tuple(kl.verifiedLayers))
+        if kl.validity == "valid" and spec not in existing_keep_specs:
             locked = lock_keep_span(
                 prepared, kl.rangeUs[0], kl.rangeUs[1], verified_layers=kl.verifiedLayers, stage=kl.stage, keep_id=kl.id
             )
             assert isinstance(locked, RhythmGrammarDocument)
             prepared = locked
+            existing_keep_specs = {(k.rangeUs, tuple(k.verifiedLayers)) for k in prepared.l3HardLocks.keepLocks}
 
     lo_us, hi_us = scope_us
     protected = sorted(
