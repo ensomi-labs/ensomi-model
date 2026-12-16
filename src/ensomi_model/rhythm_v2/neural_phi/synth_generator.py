@@ -38,6 +38,10 @@ from .synth_dsp import (
     synth_snare,
     synth_soft_pad_chord,
 )
+from .synth_regimes_ext import (
+    gen_spoken_and_ambient_breaks,
+    gen_weak_transient_orchestral_and_foley,
+)
 
 SYNTH_REGIMES: tuple[str, ...] = (
     "disperser_electronic",
@@ -47,6 +51,8 @@ SYNTH_REGIMES: tuple[str, ...] = (
     "tempo_ramp_odd_meter",
     "fast_rolls_vs_distractors",
     "break_and_formant_negatives",
+    "spoken_and_ambient_breaks",
+    "weak_transient_orchestral_and_foley",
 )
 
 
@@ -179,6 +185,9 @@ def _build_bundle(
 
     bar_nov, bar_phase, bar_idx, bar_mask = _fill_bar_metadata(events["all_beats"], bar_beats, active_ranges, t50)
     ones_200 = np.ones(t200, dtype=np.float32)
+    sig_act = float(np.clip(sigma_val, 0.006, 0.042))
+    sig_brk = max(0.036, sig_act)
+    sigma_arr = np.where(pulse_active > 0.5, sig_act, sig_brk).astype(np.float32)
     return SynthTargetBundle(
         regime=regime,
         audio_stereo=buf,
@@ -199,7 +208,7 @@ def _build_bundle(
         tatum_mask=ones_200.copy(),
         pulse_active=pulse_active,
         pulse_active_mask=ones_200.copy(),
-        sigma_pcenter=np.full(t200, float(np.clip(sigma_val, 0.006, 0.042)), dtype=np.float32),
+        sigma_pcenter=sigma_arr,
         sigma_mask=ones_200.copy(),
         disp_lag_s=(np.full(t200, float(np.clip(disp_val, 0.0, 0.145)), dtype=np.float32) * pulse_active),
         disp_mask=ones_200.copy(),
@@ -692,6 +701,12 @@ def generate_synthetic_clip(
         "tempo_ramp_odd_meter": _gen_tempo_ramp_odd_meter,
         "fast_rolls_vs_distractors": _gen_fast_rolls_vs_distractors,
         "break_and_formant_negatives": _gen_break_and_formant_negatives,
+        "spoken_and_ambient_breaks": lambda r, d, s: gen_spoken_and_ambient_breaks(
+            r, d, s, _build_bundle, _empty_events
+        ),
+        "weak_transient_orchestral_and_foley": lambda r, d, s: gen_weak_transient_orchestral_and_foley(
+            r, d, s, _build_bundle, _empty_events
+        ),
     }
     if chosen not in dispatch:
         raise ValueError(f"Unknown synthetic regime {chosen!r}; expected one of {SYNTH_REGIMES}")

@@ -52,13 +52,18 @@ from ensomi_model.rhythm_v2.neural_phi.eval_holdout import (
     roc_auc_np,
 )
 from ensomi_model.rhythm_v2.neural_phi.gt_dataset import (
+    NEURAL_TRAIN_GT_TRACK_IDS,
     CachedGTTrack,
     _extract_gt_targets_from_rendered,
     load_packed_train_gt_bundle,
     load_train_gt_tracks,
+    sample_gt_chunk_start_50,
     slice_gt_chunk,
 )
 from ensomi_model.rhythm_v2.neural_phi.losses import (
+    accumulate_val_diagnostics,
+    compute_multitask_loss,
+    finalize_val_diagnostics,
     multibar_contrastive_loss,
     offset_marginalized_chart_bce,
 )
@@ -529,3 +534,155 @@ def test_extractor_edge_durations_chunking_and_non_negativity() -> None:
             vals = getattr(phi, stream)
             assert bool(np.all(np.isfinite(vals)))
             assert float(np.min(vals)) >= 0.0, f"Negative value in {stream}"
+
+
+def test_v03_regimes_ten_gt_split_sampling_and_warm_start_16s(tmp_path: Path) -> None:
+    """Guardrail #6/#10: verify v0.3 regimes, 10-GT split isolation, balanced sampling, losses, and 16s warm-start."""
+    assert len(SYNTH_REGIMES) == 9
+    assert len(NEURAL_TRAIN_GT_TRACK_IDS) == 10
+    assert NEURAL_TRAIN_GT_TRACK_IDS.isdisjoint(GT_HOLDOUT_TRACK_IDS)
+    assert "botanica_hangpicture" not in NEURAL_TRAIN_GT_TRACK_IDS
+
+    # 1. Verify spoken_and_ambient_breaks produces zero targets on every break frame & sigma >= 0.035
+    seen_pure_break = False
+    seen_transition = False
+    for s in range(12):
+        clip = generate_synthetic_clip(9100 + s, regime="spoken_and_ambient_breaks", duration_s=10.0)
+        assert clip.audio_stereo.shape == (10 * 44100, 2)
+        assert np.all(np.isfinite(clip.audio_stereo))
+        brk = clip.pulse_active < 0.1
+        assert bool(np.any(brk))
+        assert float(np.max(clip.pulse_attack[brk])) == 0.0
+        assert float(np.max(clip.tatum_fine[brk])) == 0.0
+        assert float(np.max(clip.hf_roll_density[brk.repeat(2)])) == 0.0
+        assert float(np.min(clip.sigma_pcenter[brk])) >= 0.035
+        if bool(np.all(brk)):
+            seen_pure_break = True
+        else:
+            seen_transition = True
+    assert seen_pure_break and seen_transition
+
+    # 2. Verify weak_transient_orchestral_and_foley has active beats & soft sigma_pcenter >= 0.018
+    for s in range(6):
+        clip = generate_synthetic_clip(9200 + s, regime="weak_transient_orchestral_and_foley", duration_s=10.0)
+        assert np.all(np.isfinite(clip.audio_stereo))
+        act = clip.pulse_active > 0.5
+        assert bool(np.any(act))
+        assert float(np.max(clip.pulse_attack[act])) > 0.5
+        assert float(np.min(clip.sigma_pcenter[act])) >= 0.018 - 1e-6
+
+    # 3. Verify break-boundary & soft-attack GT sampler stays in bounds and hits break boundaries
+    t50 = 1500
+    t200 = t50 * 4
+    t400 = t200 * 2
+    act = np.ones(t200, dtype=np.float32)
+    act[:600] = 0.0
+    sig = np.full(t200, 0.012, dtype=np.float32)
+    sig[:600] = 0.032
+    sig[3000:4000] = 0.022
+    dummy = CachedGTTrack(
+        track_id="song8",
+        duration_s=30.0,
+        feat_200=np.zeros((92, t200), dtype=np.float32),
+        feat_400=np.zeros((24, t400), dtype=np.float32),
+        pulse_attack=np.zeros(t200, dtype=np.float32),
+        pulse_attack_mask=np.ones(t200, dtype=np.float32),
+        accent_heavy=np.zeros(t200, dtype=np.float32),
+        accent_sec=np.zeros(t200, dtype=np.float32),
+        tatum_fine=np.zeros(t200, dtype=np.float32),
+        pulse_active=act,
+        sigma_pcenter=sig,
+        hf_roll_density=np.zeros(t400, dtype=np.float32),
+        roll_prob_400=np.zeros(t400, dtype=np.float32),
+        bar_novelty_50=np.zeros(t50, dtype=np.float32),
+        bar_phase_50=np.zeros(t50, dtype=np.float32),
+        bar_index_50=np.zeros(t50, dtype=np.int64),
+        bar_mask_50=np.ones(t50, dtype=np.float32),
+    )
+    rng = np.random.default_rng(7)
+    starts = [sample_gt_chunk_start_50(dummy, 400, rng) for _ in range(80)]
+    assert all(0 <= s <= t50 - 400 for s in starts)
+    assert sum(1 for s in starts if s <= 150) >= 15  # Break boundary & interior sampled frequently
+
+    # 4. Verify calibrated break-quiet loss & validation diagnostics + warm-start on longer 16s context
+    run1 = tmp_path / "base_4s"
+    s1 = run_training(
+        TrainConfig(
+            out_dir=str(run1),
+            device="cpu",
+            max_steps=1,
+            batch_size=2,
+            chunk_s=4.0,
+            synth_clips=4,
+            val_synth_clips=9,
+            chart_chunks=0,
+            use_gt_tracks=False,
+            use_chart_corpus=False,
+            eval_every=1,
+            log_every=1,
+            seed=321,
+        )
+    )
+    run2 = tmp_path / "warm_16s"
+    s2 = run_training(
+        TrainConfig(
+            out_dir=str(run2),
+            device="cpu",
+            max_steps=1,
+            batch_size=2,
+            chunk_s=16.0,
+            synth_clips=4,
+            val_synth_clips=9,
+            chart_chunks=0,
+            use_gt_tracks=False,
+            use_chart_corpus=False,
+            eval_every=1,
+            log_every=1,
+            seed=322,
+            init_ckpt=s1["best_ckpt"],
+        )
+    )
+    val_entries = [h for h in s2["history"] if "val" in h]
+    assert len(val_entries) >= 2 and val_entries[0]["step"] == 0
+    assert "brk_act_p85" in val_entries[-1]["val"]
+    assert "brk_fpr_052" in val_entries[-1]["val"]
+    assert "soft_pk_mean" in val_entries[-1]["val"]
+
+    # Sanity check: compute_multitask_loss + accumulate_val_diagnostics
+    t200_b = 400
+    t400_b = 800
+    t50_b = 100
+    net = PhiThetaNet(PhiThetaModelConfig())
+    preds = net(torch.randn(2, 92, t200_b), torch.randn(2, 24, t400_b))
+    fake_act = torch.ones(2, t200_b)
+    fake_act[0, :200] = 0.0
+    fake_batch = {
+        "pulse_attack": torch.zeros(2, t200_b),
+        "pulse_attack_mask": torch.ones(2, t200_b),
+        "accent_heavy": torch.zeros(2, t200_b),
+        "accent_sec": torch.zeros(2, t200_b),
+        "accent_mask": torch.ones(2, t200_b),
+        "tatum_fine": torch.zeros(2, t200_b),
+        "tatum_mask": torch.ones(2, t200_b),
+        "pulse_active": fake_act,
+        "pulse_active_mask": torch.ones(2, t200_b),
+        "sigma_pcenter": torch.where(fake_act > 0.5, torch.full_like(fake_act, 0.022), torch.full_like(fake_act, 0.036)),
+        "sigma_mask": torch.ones(2, t200_b),
+        "disp_lag_s": torch.zeros(2, t200_b),
+        "disp_mask": torch.ones(2, t200_b),
+        "hf_roll_density": torch.zeros(2, t400_b),
+        "roll_prob_400": torch.zeros(2, t400_b),
+        "roll_mask": torch.ones(2, t400_b),
+        "bar_novelty_50": torch.zeros(2, t50_b),
+        "bar_phase_50": torch.zeros(2, t50_b),
+        "bar_index_50": torch.full((2, t50_b), -1, dtype=torch.int64),
+        "bar_mask_50": torch.zeros(2, t50_b),
+        "is_chart": torch.zeros(2),
+    }
+    loss_v, metrics_v = compute_multitask_loss(preds, fake_batch)
+    assert bool(torch.isfinite(loss_v).item())
+    assert "l_break_quiet" in metrics_v
+    buckets: dict[str, list[torch.Tensor]] = {}
+    accumulate_val_diagnostics(preds, fake_batch, buckets)
+    diag = finalize_val_diagnostics(buckets)
+    assert "brk_act_p85" in diag and "soft_act_mean" in diag

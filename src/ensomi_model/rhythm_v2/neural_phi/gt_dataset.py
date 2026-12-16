@@ -37,6 +37,15 @@ DEFAULT_GT_BATCH_DIR = Path("/Users/l/ensomi/ensomi-model/artifacts/rhythm-gt-ba
 DEFAULT_SESSION_ROOTS: tuple[Path, ...] = (Path("/Users/l/Downloads/hard-songs"),)
 AUDIO_EXTS: frozenset[str] = frozenset({".mp3", ".ogg", ".wav", ".flac"})
 
+# Canonical 10-track non-holdout neural training GT split (base 7 + verified acoustic/jazz/rubato GTs).
+NEURAL_TRAIN_GT_TRACK_IDS: frozenset[str] = GT_TRAIN_TRACK_IDS | frozenset(
+    {
+        "c04_the_seasons",
+        "c08_dry_hands",
+        "c18_someone_in_the_crowd",
+    }
+)
+
 
 @dataclass(frozen=True)
 class GTTrackSource:
@@ -116,7 +125,7 @@ def discover_train_gt_sources(
     session_roots: tuple[Path, ...] = DEFAULT_SESSION_ROOTS,
 ) -> list[GTTrackSource]:
     """Uniformly discover verified non-holdout GT tracks from batch and session directories."""
-    requested = tuple(sorted(GT_TRAIN_TRACK_IDS)) if track_ids is None else tuple(track_ids)
+    requested = tuple(sorted(NEURAL_TRAIN_GT_TRACK_IDS)) if track_ids is None else tuple(track_ids)
     assert_not_holdout(requested)
     verify_neural_train_split(requested)
 
@@ -631,3 +640,42 @@ def slice_gt_chunk(
         "bar_mask_50": _pad_or_resample_1d(track.bar_mask_50, s50, src50_len, t50_len, fill=0.0),
         "is_chart": np.float32(0.0),
     }
+
+
+def sample_gt_chunk_start_50(
+    track: CachedGTTrack,
+    src50_len: int,
+    rng: np.random.Generator,
+    *,
+    break_boundary_prob: float = 0.35,
+    soft_attack_prob: float = 0.25,
+) -> int:
+    """Sample a 50 Hz start index balancing break boundaries, soft-attack spans, and uniform coverage."""
+    n50 = int(track.bar_novelty_50.shape[0])
+    max_s50 = max(0, n50 - src50_len)
+    if max_s50 <= 0:
+        return 0
+
+    act_50 = track.pulse_active[::4][:n50]
+    sig_50 = track.sigma_pcenter[::4][:n50]
+    u = float(rng.random())
+
+    if u < break_boundary_prob:
+        brk_idx = np.flatnonzero(act_50 < 0.5)
+        if brk_idx.size > 0:
+            seams = np.flatnonzero(np.abs(np.diff((act_50 >= 0.5).astype(np.int8))) > 0) + 1
+            if seams.size > 0 and rng.random() < 0.68:
+                anchor = int(seams[int(rng.integers(0, seams.size))])
+                offset = int(rng.uniform(0.20, 0.80) * src50_len)
+            else:
+                anchor = int(brk_idx[int(rng.integers(0, brk_idx.size))])
+                offset = int(rng.uniform(0.15, 0.85) * src50_len)
+            return int(max(0, min(max_s50, anchor - offset)))
+    elif u < break_boundary_prob + soft_attack_prob:
+        soft_idx = np.flatnonzero((act_50 >= 0.5) & (sig_50 >= 0.018))
+        if soft_idx.size > 0:
+            anchor = int(soft_idx[int(rng.integers(0, soft_idx.size))])
+            offset = int(rng.uniform(0.15, 0.85) * src50_len)
+            return int(max(0, min(max_s50, anchor - offset)))
+
+    return int(rng.integers(0, max_s50 + 1))

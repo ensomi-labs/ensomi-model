@@ -42,15 +42,17 @@ from .features import FPS_50, extract_multirate_features
 from .gt_dataset import (
     CachedGTTrack,
     DEFAULT_GT_BATCH_DIR,
+    NEURAL_TRAIN_GT_TRACK_IDS,
     load_packed_train_gt_bundle,
     load_train_gt_tracks,
+    sample_gt_chunk_start_50,
     slice_gt_chunk,
 )
-from .losses import compute_multitask_loss
+from .losses import accumulate_val_diagnostics, compute_multitask_loss, finalize_val_diagnostics
 from .model import PhiThetaModelConfig, PhiThetaNet
 from .synth_generator import SYNTH_REGIMES, generate_synthetic_clip
 
-SYNTH_REGIME_WEIGHTS: tuple[float, ...] = (0.18, 0.23, 0.21, 0.13, 0.09, 0.10, 0.06)
+SYNTH_REGIME_WEIGHTS: tuple[float, ...] = (0.13, 0.11, 0.11, 0.09, 0.07, 0.09, 0.04, 0.17, 0.19)
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,7 @@ class TrainConfig:
     rclone_ckpt_dest: str | None = None
     sync_every: int = 2000
     ckpt_prefix: str = "phi_theta"
+    init_ckpt: str | None = None
 
 
 def select_torch_device(device_spec: str) -> torch.device:
@@ -219,19 +222,20 @@ def _augment_feature_sample(sample: dict[str, np.ndarray], rng: np.random.Genera
         tilt = np.linspace(-1.0, 1.0, 80, dtype=np.float32) * float(rng.uniform(-0.35, 0.35))
         f200[:80, :] += (mel_offset + tilt)[:, None]
 
-    # Simulate loud chorus next to quiet acoustic bridge inside the same GroupNorm window
-    if rng.random() < 0.25 and f200.shape[1] >= 400:
-        half = f200.shape[1] // 2
-        quiet_scale = float(rng.uniform(0.50, 0.78))
-        quiet_shift = float(rng.uniform(-0.65, -0.15))
+    # Simulate loud chorus next to quiet acoustic/orchestral passage inside the same GroupNorm window
+    if rng.random() < 0.35 and f200.shape[1] >= 400:
+        split = int(rng.uniform(0.25, 0.75) * f200.shape[1])
+        split = max(4, min(f200.shape[1] - 4, (split // 4) * 4))
+        quiet_scale = float(rng.uniform(0.35, 0.80))
+        quiet_shift = float(rng.uniform(-1.25, -0.15))
         if rng.random() < 0.5:
-            f200[:, :half] *= quiet_scale
-            f200[:80, :half] += quiet_shift
-            f400[:, : half * 2] *= quiet_scale
+            f200[:, :split] *= quiet_scale
+            f200[:80, :split] += quiet_shift
+            f400[:, : split * 2] *= quiet_scale
         else:
-            f200[:, half:] *= quiet_scale
-            f200[:80, half:] += quiet_shift
-            f400[:, half * 2 :] *= quiet_scale
+            f200[:, split:] *= quiet_scale
+            f200[:80, split:] += quiet_shift
+            f400[:, split * 2 :] *= quiet_scale
 
     # Random mel band mask (up to 12 bins inside the 80 log-mel channels)
     if rng.random() < 0.50:
@@ -274,8 +278,7 @@ def _sample_mixed_batch(
         tr = gt_tracks[int(rng.integers(0, len(gt_tracks)))]
         tempo_scale = float(rng.uniform(0.72, 1.28)) if (tr.variant != "disperser" and rng.random() < 0.50) else 1.0
         src50_len = max(40, int(round(t50_len / tempo_scale)))
-        max_s50 = max(1, tr.bar_novelty_50.shape[0] - src50_len)
-        s50 = int(rng.integers(0, max_s50))
+        s50 = sample_gt_chunk_start_50(tr, src50_len, rng)
         items.append(_augment_feature_sample(slice_gt_chunk(tr, s50, chunk_s=cfg.chunk_s, tempo_scale=tempo_scale), rng))
 
     for _ in range(n_chart):
@@ -304,10 +307,13 @@ def _evaluate_validation_pool(
     val_pool: list[dict[str, np.ndarray]],
     device: torch.device,
     batch_size: int = 16,
+    *,
+    collect_diag: bool = False,
 ) -> dict[str, float]:
     model.eval()
     totals: dict[str, float] = {}
     counts: dict[str, int] = {}
+    diag_buckets: dict[str, list[torch.Tensor]] = {}
     for start in range(0, len(val_pool), batch_size):
         chunk = val_pool[start : start + batch_size]
         batch: dict[str, torch.Tensor] = {}
@@ -321,8 +327,13 @@ def _evaluate_validation_pool(
         for k, v in m.items():
             totals[k] = totals.get(k, 0.0) + v
             counts[k] = counts.get(k, 0) + 1
+        if collect_diag:
+            accumulate_val_diagnostics(preds, batch, diag_buckets)
     model.train()
-    return {k: totals[k] / max(1, counts[k]) for k in totals}
+    out = {k: totals[k] / max(1, counts[k]) for k in totals}
+    if collect_diag:
+        out.update(finalize_val_diagnostics(diag_buckets))
+    return out
 
 
 def _lr_for_step(step: int, cfg: TrainConfig) -> float:
@@ -486,7 +497,7 @@ def _run_validation_step(
     batch_size: int,
     step: int,
 ) -> tuple[float, dict[str, float]]:
-    val_m = _evaluate_validation_pool(model, val_synth_pool, device, batch_size=batch_size)
+    val_m = _evaluate_validation_pool(model, val_synth_pool, device, batch_size=batch_size, collect_diag=True)
     val_loss = float(val_m.get("loss", float("inf")))
     if val_chart_pool:
         val_cm = _evaluate_validation_pool(model, val_chart_pool, device, batch_size=batch_size)
@@ -496,10 +507,26 @@ def _run_validation_step(
         val_m["combined_loss"] = val_loss
     print(
         f"  [val @ step {step}] val_loss={val_loss:.4f} pulse={val_m.get('l_pulse', 0.0):.4f} "
+        f"brk_p85={val_m.get('brk_act_p85', 0.0):.3f} brk_fpr={val_m.get('brk_fpr_052', 0.0):.3f} "
+        f"soft_act={val_m.get('soft_act_mean', 0.0):.3f} soft_pk={val_m.get('soft_pk_mean', 0.0):.3f}/"
+        f"{val_m.get('soft_bg_p95', 0.0):.3f} sharp_pk={val_m.get('sharp_pk_mean', 0.0):.3f} "
         f"disp_ms={val_m.get('disp_mae_ms', 0.0):.1f} chart={val_m.get('val_chart_loss', 0.0):.4f}",
         flush=True,
     )
     return val_loss, val_m
+
+
+def _maybe_warm_start(model: PhiThetaNet, init_ckpt: str | None, device: torch.device) -> int | None:
+    if not init_ckpt:
+        return None
+    ckpt_path = Path(init_ckpt)
+    if not ckpt_path.is_file():
+        raise FileNotFoundError(f"Warm-start checkpoint not found: {ckpt_path}")
+    payload = torch.load(str(ckpt_path), map_location=device, weights_only=False)
+    model.load_state_dict(payload["state_dict"], strict=True)
+    src_step = int(payload.get("step", -1))
+    print(f"[init] Warm-started weights from {ckpt_path.name} (source step={src_step})", flush=True)
+    return src_step
 
 
 def run_training(
@@ -508,7 +535,8 @@ def run_training(
 ) -> dict[str, Any]:
     """Execute full multi-task N1 Phi_theta training with strict blind-holdout guards."""
     assert_not_holdout(GT_TRAIN_TRACK_IDS)
-    verify_neural_train_split(GT_TRAIN_TRACK_IDS)
+    assert_not_holdout(NEURAL_TRAIN_GT_TRACK_IDS)
+    verify_neural_train_split(NEURAL_TRAIN_GT_TRACK_IDS)
 
     t_wall_start = time.perf_counter()
     torch.manual_seed(cfg.seed)
@@ -535,6 +563,7 @@ def run_training(
     )
 
     model = PhiThetaNet(model_cfg or PhiThetaModelConfig()).to(device)
+    warm_src_step = _maybe_warm_start(model, cfg.init_ckpt, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
     amp_dtype = (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16) if (cfg.use_amp_cuda and device.type == "cuda") else None
     scaler = torch.amp.GradScaler("cuda", enabled=True) if amp_dtype == torch.float16 else None
@@ -542,6 +571,9 @@ def run_training(
     best_ckpt = out_dir / f"{cfg.ckpt_prefix}_best.pt"
     last_ckpt = out_dir / f"{cfg.ckpt_prefix}_last.pt"
     history: list[dict[str, Any]] = []
+    if warm_src_step is not None and val_synth_pool:
+        _, init_val_m = _run_validation_step(model, val_synth_pool, val_chart_pool, device, cfg.batch_size, step=0)
+        history.append({"step": 0, "val": {k: round(v, 5) for k, v in init_val_m.items()}})
     best_val = float("inf")
     t_train_start = time.perf_counter()
     model.train()
@@ -632,6 +664,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--rclone-ckpt-dest", type=str, default=None)
     parser.add_argument("--sync-every", type=int, default=2000)
     parser.add_argument("--ckpt-prefix", type=str, default="phi_theta")
+    parser.add_argument("--init-ckpt", type=str, default=None)
     parser.add_argument("--eval-every", type=int, default=200)
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=2026)
@@ -663,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         rclone_ckpt_dest=args.rclone_ckpt_dest,
         sync_every=args.sync_every,
         ckpt_prefix=args.ckpt_prefix,
+        init_ckpt=args.init_ckpt,
         eval_every=args.eval_every,
         log_every=args.log_every,
         seed=args.seed,

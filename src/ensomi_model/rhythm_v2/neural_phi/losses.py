@@ -174,13 +174,78 @@ def _weighted_disperser_loss(pred: Tensor, target: Tensor, mask: Tensor) -> tupl
     return loss, mae_ms
 
 
+def _balanced_pulse_active_loss(
+    logits: Tensor,
+    target: Tensor,
+    sigma_pcenter: Tensor,
+) -> Tensor:
+    """Break-vs-active balanced BCE with soft-attack active emphasis for calibrated regime boundaries."""
+    bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    pos_m = (target > 0.5).to(logits.dtype)
+    neg_m = (target <= 0.5).to(logits.dtype)
+    soft_w = 1.0 + 0.5 * (sigma_pcenter >= 0.018).to(logits.dtype)
+    pos_w = pos_m * soft_w
+
+    has_pos = float(pos_m.sum().item()) >= 1.0
+    has_neg = float(neg_m.sum().item()) >= 1.0
+    if has_pos and has_neg:
+        l_pos = (bce * pos_w).sum() / pos_w.sum().clamp(min=1.0)
+        l_neg = (bce * neg_m).sum() / neg_m.sum().clamp(min=1.0)
+        return 0.45 * l_pos + 0.65 * l_neg
+    if has_neg:
+        return (bce * neg_m).sum() / neg_m.sum().clamp(min=1.0)
+    return (bce * pos_w).sum() / pos_w.sum().clamp(min=1.0)
+
+
+def _break_quiet_onset_loss(
+    preds: dict[str, Tensor],
+    idx: Tensor,
+    break_mask_200: Tensor,
+) -> Tensor:
+    """Non-focal suppression of onset, tatum, accent, and roll false positives inside unpulsed break spans."""
+    denom_200 = break_mask_200.sum()
+    if float(denom_200.item()) < 1.0:
+        return torch.zeros((), device=break_mask_200.device, dtype=break_mask_200.dtype)
+    zeros_200 = torch.zeros_like(break_mask_200)
+    l_p = (
+        F.binary_cross_entropy_with_logits(preds["pulse_attack_logit"][idx], zeros_200, reduction="none")
+        * break_mask_200
+    ).sum() / denom_200
+    l_t = (
+        F.binary_cross_entropy_with_logits(preds["tatum_fine_logit"][idx], zeros_200, reduction="none") * break_mask_200
+    ).sum() / denom_200
+    l_h = (
+        F.binary_cross_entropy_with_logits(preds["accent_heavy_logit"][idx], zeros_200, reduction="none")
+        * break_mask_200
+    ).sum() / denom_200
+    l_s = (
+        F.binary_cross_entropy_with_logits(preds["accent_sec_logit"][idx], zeros_200, reduction="none") * break_mask_200
+    ).sum() / denom_200
+    break_400 = break_mask_200.repeat_interleave(2, dim=1)
+    zeros_400 = torch.zeros_like(break_400)
+    l_r = (
+        F.binary_cross_entropy_with_logits(preds["roll_prob_400_logit"][idx], zeros_400, reduction="none") * break_400
+    ).sum() / break_400.sum().clamp(min=1.0)
+    return l_p + 0.75 * l_t + 0.35 * (l_h + l_s) + 0.50 * l_r
+
+
 def _compute_exact_subset_loss(
     preds: dict[str, Tensor],
     batch: dict[str, Tensor],
     idx: Tensor,
 ) -> tuple[Tensor, dict[str, float]]:
+    act_t = batch["pulse_active"][idx]
+    sig_t = batch["sigma_pcenter"][idx]
+    soft_active = ((act_t > 0.5) & (sig_t >= 0.018)).to(act_t.dtype)
+    pulse_mask_w = batch["pulse_attack_mask"][idx] * (1.0 + 0.65 * soft_active)
+
     l_pulse = focal_pos_weighted_bce(
-        preds["pulse_attack_logit"][idx], batch["pulse_attack"][idx], batch["pulse_attack_mask"][idx], pos_weight=7.5
+        preds["pulse_attack_logit"][idx],
+        batch["pulse_attack"][idx],
+        pulse_mask_w,
+        pos_weight=9.0,
+        gamma=1.25,
+        peak_power=1.25,
     )
     l_heavy = focal_pos_weighted_bce(
         preds["accent_heavy_logit"][idx], batch["accent_heavy"][idx], batch["accent_mask"][idx], pos_weight=8.5
@@ -191,7 +256,9 @@ def _compute_exact_subset_loss(
     l_tatum = focal_pos_weighted_bce(
         preds["tatum_fine_logit"][idx], batch["tatum_fine"][idx], batch["tatum_mask"][idx], pos_weight=5.0
     )
-    l_active = F.binary_cross_entropy_with_logits(preds["pulse_active_logit"][idx], batch["pulse_active"][idx])
+    l_active = _balanced_pulse_active_loss(preds["pulse_active_logit"][idx], act_t, sig_t)
+    break_m = (act_t < 0.1).to(act_t.dtype)
+    l_break_quiet = _break_quiet_onset_loss(preds, idx, break_m)
     l_roll_d = focal_pos_weighted_bce(
         preds["hf_roll_density_logit"][idx], batch["hf_roll_density"][idx], batch["roll_mask"][idx], pos_weight=14.0
     )
@@ -203,7 +270,7 @@ def _compute_exact_subset_loss(
     )
     sig_mask = batch["sigma_mask"][idx]
     l_sigma = (
-        F.smooth_l1_loss(preds["sigma_pcenter"][idx], batch["sigma_pcenter"][idx], beta=0.005, reduction="none") * sig_mask
+        F.smooth_l1_loss(preds["sigma_pcenter"][idx], sig_t, beta=0.005, reduction="none") * sig_mask
     ).sum() / sig_mask.sum().clamp(min=1.0)
     l_disp, disp_mae_ms = _weighted_disperser_loss(
         preds["disp_lag_s"][idx], batch["disp_lag_s"][idx], batch["disp_mask"][idx]
@@ -216,11 +283,12 @@ def _compute_exact_subset_loss(
     )
 
     exact_total = (
-        1.7 * l_pulse
+        1.85 * l_pulse
         + 1.0 * l_heavy
         + 0.8 * l_sec
         + 1.15 * l_tatum
-        + 1.2 * l_active
+        + 1.45 * l_active
+        + 0.45 * l_break_quiet
         + 1.2 * (l_roll_d + l_roll_p)
         + 0.8 * l_bar
         + 16.0 * l_sigma
@@ -231,6 +299,7 @@ def _compute_exact_subset_loss(
         "l_pulse": float(l_pulse.item()),
         "l_tatum": float(l_tatum.item()),
         "l_active": float(l_active.item()),
+        "l_break_quiet": float(l_break_quiet.item()),
         "l_roll": float((l_roll_d + l_roll_p).item()),
         "l_disp": float(l_disp.item()),
         "l_contrast": float(l_contrast.item()),
@@ -257,7 +326,7 @@ def _compute_chart_subset_loss(
         F.binary_cross_entropy_with_logits(preds["pulse_active_logit"][cidx], active_t, reduction="none") * active_m
     ).sum() / active_m.sum().clamp(min=1.0)
 
-    # Break-span negative supervision: true >=3.5 s unmapped breaks have zero pulse attacks and zero rolls
+    # Break-span negative supervision: true >=3.5 s unmapped breaks have zero pulse/tatum attacks and zero rolls
     break_m = ((active_t < 0.1).to(active_m.dtype)) * active_m
     l_chart_break = torch.zeros((), device=active_m.device, dtype=active_m.dtype)
     if float(break_m.sum().item()) >= 1.0:
@@ -265,17 +334,20 @@ def _compute_chart_subset_loss(
         l_bp = (
             F.binary_cross_entropy_with_logits(preds["pulse_attack_logit"][cidx], zeros_200, reduction="none") * break_m
         ).sum() / break_m.sum().clamp(min=1.0)
+        l_bt = (
+            F.binary_cross_entropy_with_logits(preds["tatum_fine_logit"][cidx], zeros_200, reduction="none") * break_m
+        ).sum() / break_m.sum().clamp(min=1.0)
         break_400 = break_m.repeat_interleave(2, dim=1)
         zeros_400 = torch.zeros_like(break_400)
         l_br = (
             F.binary_cross_entropy_with_logits(preds["roll_prob_400_logit"][cidx], zeros_400, reduction="none") * break_400
         ).sum() / break_400.sum().clamp(min=1.0)
-        l_chart_break = 0.35 * l_bp + 0.25 * l_br
+        l_chart_break = 0.35 * l_bp + 0.30 * l_bt + 0.25 * l_br
 
     l_chart_disp, chart_disp_mae = _weighted_disperser_loss(
         preds["disp_lag_s"][cidx], batch["disp_lag_s"][cidx], batch["disp_mask"][cidx]
     )
-    total_chart = 0.90 * l_chart_marg + 0.35 * l_chart_active + l_chart_break + 24.0 * l_chart_disp
+    total_chart = 0.90 * l_chart_marg + 0.45 * l_chart_active + l_chart_break + 24.0 * l_chart_disp
     metrics = {"l_chart_marg": float(l_chart_marg.item()), "l_chart_disp": float(l_chart_disp.item())}
     if chart_disp_mae > 0.0:
         metrics["chart_disp_mae_ms"] = chart_disp_mae
@@ -306,3 +378,81 @@ def compute_multitask_loss(
 
     metrics["loss"] = float(total.item())
     return total, metrics
+
+
+@torch.no_grad()
+def accumulate_val_diagnostics(
+    preds: dict[str, Tensor],
+    batch: dict[str, Tensor],
+    buckets: dict[str, list[Tensor]],
+) -> None:
+    """Collect exact-batch frame predictions for mid-run break, soft-attack, sharp, and roll early warnings."""
+    is_exact = batch["is_chart"] <= 0.5
+    if not bool(is_exact.any().item()):
+        return
+
+    act_t = batch["pulse_active"][is_exact]
+    sig_t = batch["sigma_pcenter"][is_exact]
+    pa_t = batch["pulse_attack"][is_exact]
+    pa_m = batch["pulse_attack_mask"][is_exact] > 0.5
+    rp_t = batch["roll_prob_400"][is_exact]
+
+    p_act = torch.sigmoid(preds["pulse_active_logit"][is_exact].float())
+    p_pa = torch.sigmoid(preds["pulse_attack_logit"][is_exact].float())
+    p_tat = torch.sigmoid(preds["tatum_fine_logit"][is_exact].float())
+    p_rp = torch.sigmoid(preds["roll_prob_400_logit"][is_exact].float())
+
+    brk = act_t < 0.1
+    soft_act = (act_t > 0.5) & (sig_t >= 0.018)
+    sharp_act = (act_t > 0.5) & (sig_t < 0.018)
+
+    if bool(brk.any().item()):
+        buckets.setdefault("brk_act", []).append(p_act[brk].cpu())
+        buckets.setdefault("brk_tat", []).append(p_tat[brk].cpu())
+        brk_400 = brk.repeat_interleave(2, dim=1)
+        buckets.setdefault("brk_roll", []).append(p_rp[brk_400].cpu())
+    if bool(soft_act.any().item()):
+        buckets.setdefault("soft_act", []).append(p_act[soft_act].cpu())
+        s_pk = soft_act & pa_m & (pa_t >= 0.85)
+        s_bg = soft_act & pa_m & (pa_t < 0.05)
+        if bool(s_pk.any().item()):
+            buckets.setdefault("soft_pk", []).append(p_pa[s_pk].cpu())
+        if bool(s_bg.any().item()):
+            buckets.setdefault("soft_bg", []).append(p_pa[s_bg].cpu())
+    if bool(sharp_act.any().item()):
+        sh_pk = sharp_act & pa_m & (pa_t >= 0.85)
+        sh_bg = sharp_act & pa_m & (pa_t < 0.05)
+        if bool(sh_pk.any().item()):
+            buckets.setdefault("sharp_pk", []).append(p_pa[sh_pk].cpu())
+        if bool(sh_bg.any().item()):
+            buckets.setdefault("sharp_bg", []).append(p_pa[sh_bg].cpu())
+    r_pk = rp_t >= 0.85
+    if bool(r_pk.any().item()):
+        buckets.setdefault("roll_pk", []).append(p_rp[r_pk].cpu())
+
+
+def finalize_val_diagnostics(buckets: dict[str, list[Tensor]]) -> dict[str, float]:
+    """Summarize accumulated validation predictions into early-warning calibration metrics."""
+    out: dict[str, float] = {}
+    if "brk_act" in buckets:
+        v = torch.cat(buckets["brk_act"])
+        out["brk_act_mean"] = float(v.mean().item())
+        out["brk_act_p85"] = float(torch.quantile(v, 0.85).item())
+        out["brk_fpr_052"] = float((v >= 0.52).float().mean().item())
+    if "brk_tat" in buckets:
+        out["brk_tat_p95"] = float(torch.quantile(torch.cat(buckets["brk_tat"]), 0.95).item())
+    if "brk_roll" in buckets:
+        out["brk_roll_fp"] = float((torch.cat(buckets["brk_roll"]) >= 0.45).float().mean().item())
+    if "soft_act" in buckets:
+        out["soft_act_mean"] = float(torch.cat(buckets["soft_act"]).mean().item())
+    if "soft_pk" in buckets:
+        out["soft_pk_mean"] = float(torch.cat(buckets["soft_pk"]).mean().item())
+    if "soft_bg" in buckets:
+        out["soft_bg_p95"] = float(torch.quantile(torch.cat(buckets["soft_bg"]), 0.95).item())
+    if "sharp_pk" in buckets:
+        out["sharp_pk_mean"] = float(torch.cat(buckets["sharp_pk"]).mean().item())
+    if "sharp_bg" in buckets:
+        out["sharp_bg_p95"] = float(torch.quantile(torch.cat(buckets["sharp_bg"]), 0.95).item())
+    if "roll_pk" in buckets:
+        out["roll_pk_mean"] = float(torch.cat(buckets["roll_pk"]).mean().item())
+    return out

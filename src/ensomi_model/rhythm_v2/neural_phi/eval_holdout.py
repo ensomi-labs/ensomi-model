@@ -25,10 +25,20 @@ import numpy as np
 from scipy.stats import rankdata
 
 from ..contracts import GT_HOLDOUT_TRACK_IDS
-from .base import NeuralPhiConfig
+from .base import (
+    TARGET_PULSE_SIGMA_FRAMES_200,
+    TARGET_ROLL_SIGMA_FRAMES_400,
+    TARGET_TATUM_SIGMA_FRAMES_200,
+    NeuralPhiConfig,
+    gaussian_peak_to_hz_gain,
+)
 from .extractor import NeuralPhiExtractorV1
 from .features import FPS_200, FPS_400, TARGET_SR, load_audio_segment
 from .synth_generator import SYNTH_REGIMES, generate_synthetic_clip
+
+_G_PULSE_HZ = gaussian_peak_to_hz_gain(TARGET_PULSE_SIGMA_FRAMES_200, FPS_200)
+_G_TATUM_HZ = gaussian_peak_to_hz_gain(TARGET_TATUM_SIGMA_FRAMES_200, FPS_200)
+_G_ROLL_HZ = gaussian_peak_to_hz_gain(TARGET_ROLL_SIGMA_FRAMES_400, FPS_400)
 
 DEFAULT_GT_BATCH_DIR = Path("/Users/l/ensomi/ensomi-model/artifacts/rhythm-gt-batch-20261214")
 DEFAULT_SMC_DIR = Path("/Users/l/ensomi/ensomi-model/ref-proj/smc/canonical/SMC_MIREX")
@@ -353,7 +363,11 @@ def evaluate_single_holdout_track(
     n1_ms = (time.perf_counter() - t0) * 1000.0
     base = _extract_m042_curves(m042_mod, stereo, sr, enable_beat_this=enable_beat_this)
 
-    n1_beat = evaluate_event_curve(phi.pulse_attack, FPS_200, gt["anchored_beats"], tol_s=0.025, min_dist_s=0.08)
+    n1_pulse_prob = phi.pulse_attack / np.float32(_G_PULSE_HZ)
+    n1_tatum_prob = phi.tatum_fine / np.float32(_G_TATUM_HZ)
+    n1_roll_prob = phi.hf_roll_density / np.float32(_G_ROLL_HZ)
+
+    n1_beat = evaluate_event_curve(n1_pulse_prob, FPS_200, gt["anchored_beats"], tol_s=0.025, min_dist_s=0.08)
     phi0_beat = evaluate_event_curve(base["phi0_pulse"], FPS_200, gt["anchored_beats"], tol_s=0.025, min_dist_s=0.08) if base else None
     bt_beat = (
         evaluate_event_curve(base["beat_this_pulse"], FPS_200, gt["anchored_beats"], tol_s=0.025, min_dist_s=0.08)
@@ -369,11 +383,11 @@ def evaluate_single_holdout_track(
         roc_auc_np(active_gt[: len(base["phi0_active"])], base["phi0_active"][: len(active_gt)]) if base else float("nan")
     )
 
-    n1_tatum = evaluate_event_curve(phi.tatum_fine, FPS_200, gt["tatum_all"], tol_s=0.020, min_dist_s=0.025)
+    n1_tatum = evaluate_event_curve(n1_tatum_prob, FPS_200, gt["tatum_all"], tol_s=0.020, min_dist_s=0.025)
     phi0_tatum = evaluate_event_curve(base["phi0_tatum"], FPS_200, gt["tatum_all"], tol_s=0.020, min_dist_s=0.025) if base else None
     tuplet_report: dict[str, Any] | None = None
     if len(gt["tuplets"]) > 0:
-        n1_tup = match_events_f1(pick_peaks_1d(phi.tatum_fine, FPS_200, threshold=0.25, min_dist_s=0.025), gt["tuplets"], tol_s=0.020)
+        n1_tup = match_events_f1(pick_peaks_1d(n1_tatum_prob, FPS_200, threshold=0.25, min_dist_s=0.025), gt["tuplets"], tol_s=0.020)
         p0_tup = (
             match_events_f1(pick_peaks_1d(base["phi0_tatum"], FPS_200, threshold=0.25, min_dist_s=0.025), gt["tuplets"], tol_s=0.020)
             if base
@@ -385,10 +399,10 @@ def evaluate_single_holdout_track(
             "phi0_recall_20ms": p0_tup["recall"] if p0_tup is not None else float("nan"),
         }
 
-    n1_roll = _evaluate_roll_and_confetti(0.5 * (phi.hf_roll_density + phi.hf_retrig_wav), FPS_400, gt["rolls"], fp_threshold=0.45)
+    n1_roll = _evaluate_roll_and_confetti(0.5 * (n1_roll_prob + phi.hf_retrig_wav), FPS_400, gt["rolls"], fp_threshold=0.45)
     phi0_roll = _evaluate_roll_and_confetti(base["phi0_roll_200"], FPS_200, gt["rolls"], fp_threshold=0.45) if base else None
     per_epoch = _evaluate_per_epoch_beats(
-        gt["epoch_summaries"], gt["anchored_beats"], phi.pulse_attack, base["phi0_pulse"] if base else None
+        gt["epoch_summaries"], gt["anchored_beats"], n1_pulse_prob, base["phi0_pulse"] if base else None
     )
 
     return {
@@ -444,7 +458,7 @@ def evaluate_smc_corpus(
             continue
         stereo, sr = load_audio_segment(wav_path, target_sr=TARGET_SR)
         phi = extractor.extract(stereo, sr, start_s=0.0)
-        m_n1 = evaluate_event_curve(phi.pulse_attack, FPS_200, gt_beats, tol_s=0.070, frame_tol_s=0.020, min_dist_s=0.18)
+        m_n1 = evaluate_event_curve(phi.pulse_attack / np.float32(_G_PULSE_HZ), FPS_200, gt_beats, tol_s=0.070, frame_tol_s=0.020, min_dist_s=0.18)
         n1_prs.append(m_n1["pr_auc"])
         n1_f1s.append(m_n1["f1_best"])
 
@@ -469,6 +483,60 @@ def evaluate_smc_corpus(
     }
 
 
+def _eval_one_synth_clip(
+    regime: str,
+    clip: Any,
+    phi: Any,
+    base: dict[str, np.ndarray] | None,
+    acc: dict[str, list[float]],
+) -> None:
+    n1_roll_stream = 0.5 * (phi.hf_roll_density / np.float32(_G_ROLL_HZ) + phi.hf_retrig_wav)
+    if regime == "disperser_electronic" and float(np.max(clip.disp_lag_s)) > 0.01:
+        act = clip.pulse_active > 0.5
+        err = float(np.mean(np.abs(phi.disp_lag_s[: len(act)][act] - clip.disp_lag_s[act]))) * 1000.0
+        acc["disp_errs_ms"].append(err)
+    elif regime in ("drumless_strings_pads", "drumless_flute_guitar"):
+        acc["drumless_n1_pr"].append(average_precision_np(clip.pulse_attack, phi.pulse_attack[: len(clip.pulse_attack)]))
+        if base is not None:
+            acc["drumless_p0_pr"].append(
+                average_precision_np(clip.pulse_attack[: len(base["phi0_pulse"])], base["phi0_pulse"][: len(clip.pulse_attack)])
+            )
+    elif regime == "fast_rolls_vs_distractors":
+        pr_r = average_precision_np(clip.roll_prob_400, n1_roll_stream[: len(clip.roll_prob_400)])
+        if not math.isnan(pr_r):
+            acc["roll_n1_pr"].append(pr_r)
+        if base is not None:
+            gt_200 = clip.roll_prob_400[::2]
+            pr_p0 = average_precision_np(gt_200[: len(base["phi0_roll_200"])], base["phi0_roll_200"][: len(gt_200)])
+            if not math.isnan(pr_p0):
+                acc["roll_p0_pr"].append(pr_p0)
+    elif regime == "break_and_formant_negatives":
+        acc["neg_fp_n1"].append(float(np.mean(n1_roll_stream >= 0.45)))
+        acc["neg_active_n1"].append(float(np.mean(phi.pulse_active)))
+        if base is not None:
+            acc["neg_fp_p0"].append(float(np.mean(base["phi0_roll_200"] >= 0.45)))
+            acc["neg_active_p0"].append(float(np.mean(base["phi0_active"])))
+    elif regime == "spoken_and_ambient_breaks":
+        brk = clip.pulse_active < 0.1
+        if bool(np.any(brk)):
+            pa_brk = phi.pulse_active[: len(brk)][brk]
+            acc["spoken_brk_act_n1"].append(float(np.mean(pa_brk)))
+            acc["spoken_brk_fpr_n1"].append(float(np.mean(pa_brk >= 0.52)))
+            if base is not None:
+                p0_brk = base["phi0_active"][: len(brk)][brk[: len(base["phi0_active"])]]
+                if p0_brk.size > 0:
+                    acc["spoken_brk_act_p0"].append(float(np.mean(p0_brk)))
+    elif regime == "weak_transient_orchestral_and_foley":
+        acc["orch_n1_pr"].append(average_precision_np(clip.pulse_attack, phi.pulse_attack[: len(clip.pulse_attack)]))
+        act = clip.pulse_active > 0.5
+        if bool(np.any(act)):
+            acc["orch_act_n1"].append(float(np.mean(phi.pulse_active[: len(act)][act])))
+        if base is not None:
+            acc["orch_p0_pr"].append(
+                average_precision_np(clip.pulse_attack[: len(base["phi0_pulse"])], base["phi0_pulse"][: len(clip.pulse_attack)])
+            )
+
+
 def evaluate_unseen_synthetic_suite(
     extractor: NeuralPhiExtractorV1,
     m042_mod: ModuleType | None,
@@ -476,57 +544,47 @@ def evaluate_unseen_synthetic_suite(
     seed_base: int = 999001,
     clips_per_regime: int = 4,
 ) -> dict[str, Any]:
-    """Evaluate unseen synthetic Disperser, drumless, fast-roll, and adversarial confetti clips."""
-    disp_errs_ms: list[float] = []
-    drumless_n1_pr, drumless_p0_pr = [], []
-    roll_n1_pr, roll_p0_pr = [], []
-    neg_fp_n1, neg_fp_p0 = [], []
-    neg_active_n1, neg_active_p0 = [], []
-
+    """Evaluate unseen synthetic Disperser, drumless, fast-roll, speech-break, and orchestral/foley clips."""
+    acc: dict[str, list[float]] = {
+        "disp_errs_ms": [],
+        "drumless_n1_pr": [],
+        "drumless_p0_pr": [],
+        "roll_n1_pr": [],
+        "roll_p0_pr": [],
+        "neg_fp_n1": [],
+        "neg_fp_p0": [],
+        "neg_active_n1": [],
+        "neg_active_p0": [],
+        "spoken_brk_act_n1": [],
+        "spoken_brk_fpr_n1": [],
+        "spoken_brk_act_p0": [],
+        "orch_n1_pr": [],
+        "orch_p0_pr": [],
+        "orch_act_n1": [],
+    }
     for r_i, regime in enumerate(SYNTH_REGIMES):
         for k in range(clips_per_regime):
             clip = generate_synthetic_clip(seed_base + r_i * 100 + k, regime=regime, duration_s=8.0)
             phi = extractor.extract(clip.audio_stereo, clip.sr, start_s=0.0)
             base = _extract_m042_curves(m042_mod, clip.audio_stereo, clip.sr, enable_beat_this=False)
-
-            if regime == "disperser_electronic" and float(np.max(clip.disp_lag_s)) > 0.01:
-                act = clip.pulse_active > 0.5
-                err = float(np.mean(np.abs(phi.disp_lag_s[: len(act)][act] - clip.disp_lag_s[act]))) * 1000.0
-                disp_errs_ms.append(err)
-            elif regime in ("drumless_strings_pads", "drumless_flute_guitar"):
-                pr_n1 = average_precision_np(clip.pulse_attack, phi.pulse_attack[: len(clip.pulse_attack)])
-                drumless_n1_pr.append(pr_n1)
-                if base is not None:
-                    pr_p0 = average_precision_np(clip.pulse_attack[: len(base["phi0_pulse"])], base["phi0_pulse"][: len(clip.pulse_attack)])
-                    drumless_p0_pr.append(pr_p0)
-            elif regime == "fast_rolls_vs_distractors":
-                n1_stream = 0.5 * (phi.hf_roll_density + phi.hf_retrig_wav)
-                pr_r = average_precision_np(clip.roll_prob_400, n1_stream[: len(clip.roll_prob_400)])
-                if not math.isnan(pr_r):
-                    roll_n1_pr.append(pr_r)
-                if base is not None:
-                    gt_200 = clip.roll_prob_400[::2]
-                    pr_p0 = average_precision_np(gt_200[: len(base["phi0_roll_200"])], base["phi0_roll_200"][: len(gt_200)])
-                    if not math.isnan(pr_p0):
-                        roll_p0_pr.append(pr_p0)
-            elif regime == "break_and_formant_negatives":
-                n1_stream = 0.5 * (phi.hf_roll_density + phi.hf_retrig_wav)
-                neg_fp_n1.append(float(np.mean(n1_stream >= 0.45)))
-                neg_active_n1.append(float(np.mean(phi.pulse_active)))
-                if base is not None:
-                    neg_fp_p0.append(float(np.mean(base["phi0_roll_200"] >= 0.45)))
-                    neg_active_p0.append(float(np.mean(base["phi0_active"])))
+            _eval_one_synth_clip(regime, clip, phi, base, acc)
 
     return {
-        "disperser_lag_mae_ms_n1": round(float(np.mean(disp_errs_ms)), 2) if disp_errs_ms else None,
-        "drumless_beat_pr_auc_n1": round(float(np.nanmean(drumless_n1_pr)), 4) if drumless_n1_pr else None,
-        "drumless_beat_pr_auc_phi0": round(float(np.nanmean(drumless_p0_pr)), 4) if drumless_p0_pr else None,
-        "fast_roll_pr_auc_n1": round(float(np.nanmean(roll_n1_pr)), 4) if roll_n1_pr else None,
-        "fast_roll_pr_auc_phi0": round(float(np.nanmean(roll_p0_pr)), 4) if roll_p0_pr else None,
-        "adversarial_break_roll_fp_n1": round(float(np.mean(neg_fp_n1)), 5) if neg_fp_n1 else None,
-        "adversarial_break_roll_fp_phi0": round(float(np.mean(neg_fp_p0)), 5) if neg_fp_p0 else None,
-        "adversarial_break_mean_pulse_active_n1": round(float(np.mean(neg_active_n1)), 4) if neg_active_n1 else None,
-        "adversarial_break_mean_pulse_active_phi0": round(float(np.mean(neg_active_p0)), 4) if neg_active_p0 else None,
+        "disperser_lag_mae_ms_n1": round(float(np.mean(acc["disp_errs_ms"])), 2) if acc["disp_errs_ms"] else None,
+        "drumless_beat_pr_auc_n1": round(float(np.nanmean(acc["drumless_n1_pr"])), 4) if acc["drumless_n1_pr"] else None,
+        "drumless_beat_pr_auc_phi0": round(float(np.nanmean(acc["drumless_p0_pr"])), 4) if acc["drumless_p0_pr"] else None,
+        "fast_roll_pr_auc_n1": round(float(np.nanmean(acc["roll_n1_pr"])), 4) if acc["roll_n1_pr"] else None,
+        "fast_roll_pr_auc_phi0": round(float(np.nanmean(acc["roll_p0_pr"])), 4) if acc["roll_p0_pr"] else None,
+        "adversarial_break_roll_fp_n1": round(float(np.mean(acc["neg_fp_n1"])), 5) if acc["neg_fp_n1"] else None,
+        "adversarial_break_roll_fp_phi0": round(float(np.mean(acc["neg_fp_p0"])), 5) if acc["neg_fp_p0"] else None,
+        "adversarial_break_mean_pulse_active_n1": round(float(np.mean(acc["neg_active_n1"])), 4) if acc["neg_active_n1"] else None,
+        "adversarial_break_mean_pulse_active_phi0": round(float(np.mean(acc["neg_active_p0"])), 4) if acc["neg_active_p0"] else None,
+        "spoken_ambient_break_mean_pulse_active_n1": round(float(np.mean(acc["spoken_brk_act_n1"])), 4) if acc["spoken_brk_act_n1"] else None,
+        "spoken_ambient_break_fpr_052_n1": round(float(np.mean(acc["spoken_brk_fpr_n1"])), 4) if acc["spoken_brk_fpr_n1"] else None,
+        "spoken_ambient_break_mean_pulse_active_phi0": round(float(np.mean(acc["spoken_brk_act_p0"])), 4) if acc["spoken_brk_act_p0"] else None,
+        "weak_transient_orch_foley_pr_auc_n1": round(float(np.nanmean(acc["orch_n1_pr"])), 4) if acc["orch_n1_pr"] else None,
+        "weak_transient_orch_foley_pr_auc_phi0": round(float(np.nanmean(acc["orch_p0_pr"])), 4) if acc["orch_p0_pr"] else None,
+        "weak_transient_orch_foley_pulse_active_n1": round(float(np.mean(acc["orch_act_n1"])), 4) if acc["orch_act_n1"] else None,
     }
 
 

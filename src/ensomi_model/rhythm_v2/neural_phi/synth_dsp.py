@@ -347,3 +347,154 @@ def apply_disperser_stereo(
     if peak > 0.99:
         out = (out * (0.98 / peak)).astype(np.float32)
     return out, float(lag_s)
+
+
+def synth_bowed_string_chord(
+    freqs_hz: list[float],
+    dur_s: float,
+    sr: int,
+    *,
+    attack_s: float = 0.075,
+    vibrato_hz: float = 5.2,
+    brightness_hz: float = 1900.0,
+) -> np.ndarray:
+    """Synthesize a rich bowed orchestral string/woodwind chord with slow attack swell and body resonance."""
+    n = max(32, int(dur_s * sr))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    vib_depth = np.minimum(1.0, t / max(0.08, attack_s * 1.4)) * 0.0042
+    vib = np.cumsum(vib_depth * np.sin(2.0 * math.pi * vibrato_hz * t)) / float(sr)
+    wav = np.zeros(n, dtype=np.float64)
+
+    for idx_f, f in enumerate(freqs_hz):
+        det = 1.0 + (0.0028 if idx_f % 2 == 0 else -0.0025)
+        for voice_f, voice_gain in ((f, 1.0), (f * det, 0.55)):
+            ph = 2.0 * math.pi * voice_f * (t + vib)
+            for k in range(1, 8):
+                if voice_f * k >= 0.42 * sr:
+                    break
+                wav += (voice_gain / (k**1.12)) * np.sin(k * ph)
+
+    cutoff = float(np.clip(brightness_hz, 650.0, 0.40 * sr))
+    sos_lp = butter(2, cutoff / (0.5 * sr), btype="lowpass", output="sos")
+    wav = sosfilt(sos_lp, wav)
+    atk = np.minimum(1.0, t / max(0.015, attack_s))
+    rel = np.minimum(1.0, (dur_s - t) / max(0.015, min(0.28, 0.30 * dur_s)))
+    wav *= (atk**1.6) * (rel**1.2)
+    return (wav / max(1e-6, float(np.max(np.abs(wav))))).astype(np.float32)
+
+
+def synth_legato_piano_note(
+    freq_hz: float,
+    dur_s: float,
+    sr: int,
+    *,
+    attack_s: float = 0.022,
+    sustain_s: float = 1.15,
+) -> np.ndarray:
+    """Synthesize a soft-hammer legato acoustic piano note with long sustain-pedal resonance."""
+    n = max(32, int(dur_s * sr))
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    wav = np.zeros(n, dtype=np.float64)
+    for k in range(1, 8):
+        if freq_hz * k >= 0.42 * sr:
+            break
+        inh = 1.0 + 0.00028 * k * k
+        tau = max(0.06, sustain_s / (0.65 + 0.45 * k))
+        amp = (1.0 / (k**1.35)) * np.exp(-t / tau)
+        wav += amp * np.sin(2.0 * math.pi * freq_hz * k * inh * t)
+    atk = np.minimum(1.0, t / max(0.006, attack_s)) ** 1.4
+    rel = np.minimum(1.0, (dur_s - t) / max(0.015, min(0.18, 0.25 * dur_s)))
+    wav *= atk * rel
+    return (wav / max(1e-6, float(np.max(np.abs(wav))))).astype(np.float32)
+
+
+def _synth_one_speech_syllable(rng: np.random.Generator, sr: int, syl_dur: float) -> np.ndarray:
+    sn = max(64, int(syl_dur * sr))
+    st = np.arange(sn, dtype=np.float64) / float(sr)
+    f0_start = float(rng.uniform(95.0, 255.0))
+    f0_end = f0_start * float(rng.uniform(0.84, 1.18))
+    f0_t = f0_start + (f0_end - f0_start) * (st / max(1e-4, syl_dur))
+    ph = 2.0 * math.pi * np.cumsum(f0_t) / float(sr)
+    glottal = sum((1.0 / (k**1.15)) * np.sin(k * ph) for k in range(1, 7))
+
+    f1 = float(rng.uniform(320.0, 820.0))
+    f2 = float(rng.uniform(980.0, 2350.0))
+    nyq = 0.5 * float(sr)
+    sos1 = butter(2, [max(0.01, (f1 * 0.78) / nyq), min(0.92, (f1 * 1.25) / nyq)], btype="bandpass", output="sos")
+    sos2 = butter(2, [max(0.01, (f2 * 0.80) / nyq), min(0.92, (f2 * 1.22) / nyq)], btype="bandpass", output="sos")
+    voiced = (0.65 * sosfilt(sos1, glottal) + 0.45 * sosfilt(sos2, glottal)) * np.hanning(sn)
+
+    # Optional sharp plosive consonant pop ("p/t/k/b/d") or sibilant fricative ("s/sh/ch")
+    if rng.random() < 0.42:
+        p_len = min(sn, max(32, int(float(rng.uniform(0.010, 0.026)) * sr)))
+        pt = np.arange(p_len, dtype=np.float64) / float(sr)
+        pop = rng.normal(0.0, 1.0, p_len) * np.exp(-pt / 0.005)
+        sos_p = butter(2, [600.0 / nyq, 4200.0 / nyq], btype="bandpass", output="sos")
+        voiced[:p_len] += 0.55 * sosfilt(sos_p, pop)
+    if rng.random() < 0.45:
+        f_len = min(sn, max(64, int(float(rng.uniform(0.032, 0.095)) * sr)))
+        sib = rng.normal(0.0, 1.0, f_len) * np.hanning(f_len)
+        sos_s = butter(3, [3200.0 / nyq, min(8800.0, 0.45 * sr) / nyq], btype="bandpass", output="sos")
+        off = 0 if rng.random() < 0.5 else max(0, sn - f_len)
+        voiced[off : off + f_len] += 0.35 * sosfilt(sos_s, sib)
+
+    return (voiced / max(1e-6, float(np.max(np.abs(voiced))))).astype(np.float32)
+
+
+def inject_realistic_speech_stream(
+    buf: np.ndarray,
+    rng: np.random.Generator,
+    sr: int,
+    *,
+    lo_s: float,
+    hi_s: float,
+    gain: float = 0.42,
+) -> None:
+    """Inject aperiodic spoken dialogue / monologue phrases (zero musical pulse) into [lo_s, hi_s]."""
+    cursor = float(lo_s) + float(rng.uniform(0.05, 0.45))
+    pan = float(rng.uniform(0.42, 0.58))
+    while cursor < hi_s - 0.18:
+        n_syls = int(rng.integers(2, 7))
+        for _ in range(n_syls):
+            syl_dur = float(rng.uniform(0.08, 0.24))
+            if cursor + syl_dur >= hi_s - 0.04:
+                break
+            syl = _synth_one_speech_syllable(rng, sr, syl_dur)
+            amp = gain * float(rng.uniform(0.45, 1.05))
+            add_stereo_at(buf, int(cursor * sr), syl * amp, pan=pan)
+            cursor += syl_dur + float(rng.uniform(0.02, 0.14))
+        cursor += float(rng.uniform(0.22, 1.15))
+
+
+def inject_granular_foley_bed(
+    buf: np.ndarray,
+    rng: np.random.Generator,
+    sr: int,
+    *,
+    lo_s: float,
+    hi_s: float,
+    density_per_s: float = 42.0,
+    level: float = 0.14,
+) -> None:
+    """Inject aperiodic granular dust, vinyl crackle, and foley micro-pops that MUST NOT trigger beats/rolls."""
+    span_s = max(0.0, float(hi_s) - float(lo_s))
+    if span_s < 0.05:
+        return
+    n_events = max(4, int(round(span_s * density_per_s)))
+    nyq = 0.5 * float(sr)
+    sos_bp = butter(2, [1400.0 / nyq, min(11500.0, 0.45 * sr) / nyq], btype="bandpass", output="sos")
+    for _ in range(n_events):
+        t_pos = float(rng.uniform(lo_s, hi_s - 0.02))
+        if rng.random() < 0.45:
+            g_len = max(32, int(float(rng.uniform(0.003, 0.014)) * sr))
+            gt = np.arange(g_len, dtype=np.float64) / float(sr)
+            raw = rng.normal(0.0, 1.0, g_len) * np.exp(-gt / max(0.001, g_len / (3.0 * sr)))
+            grain = sosfilt(sos_bp, raw)
+        else:
+            g_len = max(48, int(float(rng.uniform(0.008, 0.036)) * sr))
+            gt = np.arange(g_len, dtype=np.float64) / float(sr)
+            freq = float(rng.uniform(900.0, 9500.0))
+            grain = np.sin(2.0 * math.pi * freq * gt) * np.hanning(g_len)
+        peak = max(1e-6, float(np.max(np.abs(grain))))
+        amp = level * float(rng.uniform(0.25, 1.15))
+        add_stereo_at(buf, int(t_pos * sr), (grain / peak * amp).astype(np.float32), pan=float(rng.uniform(0.08, 0.92)))
