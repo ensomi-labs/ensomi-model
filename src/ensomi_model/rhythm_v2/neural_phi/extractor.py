@@ -9,13 +9,28 @@ from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
+from scipy.ndimage import maximum_filter1d
 import torch
 
 from ..contracts import PhiEvidence
-from .base import NeuralPhiConfig
+from .base import (
+    DIGITAL_SILENCE_RMS_FLOOR,
+    TARGET_ACCENT_SIGMA_FRAMES_200,
+    TARGET_PULSE_SIGMA_FRAMES_200,
+    TARGET_ROLL_SIGMA_FRAMES_400,
+    TARGET_TATUM_SIGMA_FRAMES_200,
+    NeuralPhiConfig,
+    gaussian_peak_to_hz_gain,
+)
 from .export_onnx import load_phi_theta_checkpoint
-from .features import FPS_200, extract_multirate_features
+from .features import FPS_200, FPS_400, FPS_ENV_2K, extract_multirate_features
 from .model import OUTPUT_HEAD_NAMES, PhiThetaModelConfig, PhiThetaNet
+
+_PULSE_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_PULSE_SIGMA_FRAMES_200, FPS_200)
+_ACCENT_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_ACCENT_SIGMA_FRAMES_200, FPS_200)
+_TATUM_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_TATUM_SIGMA_FRAMES_200, FPS_200)
+_ROLL_HZ_GAIN = gaussian_peak_to_hz_gain(TARGET_ROLL_SIGMA_FRAMES_400, FPS_400)
+_SILENCE_ENV_WINDOW_S = 0.050  # 50 ms local peak RMS window (>2 cycles down to 40 Hz)
 
 
 def _sigmoid_np(x: np.ndarray) -> np.ndarray:
@@ -32,6 +47,46 @@ def _cosine_crossfade_weights(length: int, left_ov: int, right_ov: int) -> np.nd
         n = min(right_ov, length)
         w[-n:] *= np.linspace(1.0, 0.0, n, dtype=np.float32)
     return w
+
+
+def _active_envelope_gate(
+    env_2khz: np.ndarray,
+    start_s: float,
+    target_times: np.ndarray,
+) -> np.ndarray:
+    """Return {0.0, 1.0} float32 mask suppressing pure digital silence below DIGITAL_SILENCE_RMS_FLOOR."""
+    if env_2khz.size == 0:
+        return np.zeros(len(target_times), dtype=np.float32)
+    win_frames = max(1, min(int(env_2khz.size), int(round(_SILENCE_ENV_WINDOW_S * FPS_ENV_2K)) | 1))
+    local_peak = maximum_filter1d(env_2khz.astype(np.float32, copy=False), size=win_frames, mode="nearest")
+    if local_peak.size == 1:
+        active = np.full(len(target_times), float(local_peak[0]) > DIGITAL_SILENCE_RMS_FLOOR)
+    else:
+        env_times = float(start_s) + np.arange(local_peak.size, dtype=np.float64) / FPS_ENV_2K
+        active = np.interp(target_times, env_times, local_peak.astype(np.float64)) > DIGITAL_SILENCE_RMS_FLOOR
+    return active.astype(np.float32)
+
+
+def _to_poisson_rate_hz(
+    logits: np.ndarray,
+    gain_hz: float,
+    silence_gate: np.ndarray,
+) -> np.ndarray:
+    """Convert soft-peak logits to physical Poisson impulse density (Hz) via 1 / (sqrt(2*pi) * sigma_s)."""
+    prob = _sigmoid_np(logits)
+    return np.maximum(np.float32(0.0), prob * np.float32(gain_hz) * silence_gate).astype(np.float32)
+
+
+def _to_fast_roll_rate_hz(
+    density_logit: np.ndarray,
+    span_prob_400: np.ndarray,
+    silence_gate_400: np.ndarray,
+) -> np.ndarray:
+    """Convert 400 Hz roll logits to excess Poisson density (Hz) above the neutral log-odds floor."""
+    pos_logit = np.clip(density_logit.astype(np.float32), 0.0, 40.0)
+    pos_excess = np.tanh(np.float32(0.5) * pos_logit)
+    gated = pos_excess * span_prob_400 * silence_gate_400
+    return np.maximum(np.float32(0.0), gated * np.float32(_ROLL_HZ_GAIN)).astype(np.float32)
 
 
 class NeuralPhiExtractorV1:
@@ -163,24 +218,29 @@ class NeuralPhiExtractorV1:
         sim_norm = np.linalg.norm(sim, axis=1, keepdims=True)
         sim_unit = (sim / np.maximum(sim_norm, 1e-6)).astype(np.float32)
 
+        gate_200 = _active_envelope_gate(feats.env_2khz, feats.start_s, feats.times_200)
+        gate_400 = _active_envelope_gate(feats.env_2khz, feats.start_s, feats.times_400)
+        gate_50 = _active_envelope_gate(feats.env_2khz, feats.start_s, feats.times_50)
+        roll_span_prob_400 = (_sigmoid_np(raw["roll_prob_400_logit"]) * gate_400).astype(np.float32)
+
         evidence = PhiEvidence(
             sr=feats.sr,
             start_s=feats.start_s,
             duration_s=feats.duration_s,
             times_200=feats.times_200,
-            pulse_attack=_sigmoid_np(raw["pulse_attack_logit"]),
-            accent_heavy=_sigmoid_np(raw["accent_heavy_logit"]),
-            accent_sec=_sigmoid_np(raw["accent_sec_logit"]),
-            tatum_fine=_sigmoid_np(raw["tatum_fine_logit"]),
-            pulse_active=np.clip(_sigmoid_np(raw["pulse_active_logit"]), 0.0, 1.0).astype(np.float32),
+            pulse_attack=_to_poisson_rate_hz(raw["pulse_attack_logit"], _PULSE_HZ_GAIN, gate_200),
+            accent_heavy=_to_poisson_rate_hz(raw["accent_heavy_logit"], _ACCENT_HZ_GAIN, gate_200),
+            accent_sec=_to_poisson_rate_hz(raw["accent_sec_logit"], _ACCENT_HZ_GAIN, gate_200),
+            tatum_fine=_to_poisson_rate_hz(raw["tatum_fine_logit"], _TATUM_HZ_GAIN, gate_200),
+            pulse_active=np.clip(_sigmoid_np(raw["pulse_active_logit"]) * gate_200, 0.0, 1.0).astype(np.float32),
             sigma_pcenter=np.clip(raw["sigma_pcenter"], 0.005, 0.045).astype(np.float32),
             disp_lag_s=np.maximum(0.0, raw["disp_lag_s"]).astype(np.float32),
             times_400=feats.times_400,
-            hf_roll_density=_sigmoid_np(raw["hf_roll_density_logit"]),
-            hf_retrig_wav=_sigmoid_np(raw["roll_prob_400_logit"]),
+            hf_roll_density=_to_fast_roll_rate_hz(raw["hf_roll_density_logit"], roll_span_prob_400, gate_400),
+            hf_retrig_wav=roll_span_prob_400,
             times_50=feats.times_50,
             sim_embed_50=sim_unit,
-            bar_novelty_50=_sigmoid_np(raw["bar_novelty_50_logit"]),
+            bar_novelty_50=(_sigmoid_np(raw["bar_novelty_50_logit"]) * gate_50).astype(np.float32),
             sub_wav_44k=feats.sub_wav_44k,
             env_2khz=feats.env_2khz,
             backend_name=self.config.backend_name,

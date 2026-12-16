@@ -22,7 +22,13 @@ from typing import Any
 import numpy as np
 
 from ..contracts import GT_HOLDOUT_TRACK_IDS, GT_TRAIN_TRACK_IDS, assert_not_holdout
-from .base import verify_neural_train_split
+from .base import (
+    TARGET_ACCENT_SIGMA_FRAMES_200,
+    TARGET_PULSE_SIGMA_FRAMES_200,
+    TARGET_ROLL_SIGMA_FRAMES_400,
+    TARGET_TATUM_SIGMA_FRAMES_200,
+    verify_neural_train_split,
+)
 from .features import FPS_50, FPS_200, FPS_400, TARGET_SR, extract_multirate_features, load_audio_segment
 from .synth_dsp import apply_disperser_stereo, hpss_harmonic_residual
 from .synth_generator import splat_gaussian_events
@@ -240,7 +246,12 @@ def _extract_gt_targets_from_rendered(
     for b_lo, b_hi in rendered.get("breakRangesUs", []):
         pulse_active[(times_200 >= float(b_lo) * 1e-6) & (times_200 <= float(b_hi) * 1e-6)] = 0.0
 
-    pulse_attack = splat_gaussian_events(np.asarray(ev["anchored_beats"], dtype=np.float64), FPS_200, t200, sigma_frames=0.72)
+    pulse_attack = splat_gaussian_events(
+        np.asarray(ev["anchored_beats"], dtype=np.float64),
+        FPS_200,
+        t200,
+        sigma_frames=TARGET_PULSE_SIGMA_FRAMES_200,
+    )
     pulse_mask = np.ones(t200, dtype=np.float32)
     for vt in ev["virtual_beats"]:
         k = int(round(vt * FPS_200))
@@ -251,7 +262,12 @@ def _extract_gt_targets_from_rendered(
         k = int(round(lt * FPS_200))
         sigma_pcenter[max(0, k - 6) : min(t200, k + 7)] = 0.020
 
-    hf_roll = splat_gaussian_events(np.asarray(ev["roll_times"], dtype=np.float64), FPS_400, t400, sigma_frames=0.80)
+    hf_roll = splat_gaussian_events(
+        np.asarray(ev["roll_times"], dtype=np.float64),
+        FPS_400,
+        t400,
+        sigma_frames=TARGET_ROLL_SIGMA_FRAMES_400,
+    )
     roll_prob = np.zeros(t400, dtype=np.float32)
     for r_lo, r_hi in ev["roll_spans"]:
         roll_prob[max(0, int(math.floor(r_lo * FPS_400))) : min(t400, int(math.ceil(r_hi * FPS_400)))] = 1.0
@@ -274,9 +290,24 @@ def _extract_gt_targets_from_rendered(
     return {
         "pulse_attack": pulse_attack,
         "pulse_attack_mask": pulse_mask,
-        "accent_heavy": splat_gaussian_events(np.asarray(ev["heavy_times"], dtype=np.float64), FPS_200, t200, sigma_frames=0.72),
-        "accent_sec": splat_gaussian_events(np.asarray(ev["sec_times"], dtype=np.float64), FPS_200, t200, sigma_frames=0.72),
-        "tatum_fine": splat_gaussian_events(np.asarray(ev["tatum_times"], dtype=np.float64), FPS_200, t200, sigma_frames=0.65),
+        "accent_heavy": splat_gaussian_events(
+            np.asarray(ev["heavy_times"], dtype=np.float64),
+            FPS_200,
+            t200,
+            sigma_frames=TARGET_ACCENT_SIGMA_FRAMES_200,
+        ),
+        "accent_sec": splat_gaussian_events(
+            np.asarray(ev["sec_times"], dtype=np.float64),
+            FPS_200,
+            t200,
+            sigma_frames=TARGET_ACCENT_SIGMA_FRAMES_200,
+        ),
+        "tatum_fine": splat_gaussian_events(
+            np.asarray(ev["tatum_times"], dtype=np.float64),
+            FPS_200,
+            t200,
+            sigma_frames=TARGET_TATUM_SIGMA_FRAMES_200,
+        ),
         "pulse_active": pulse_active,
         "sigma_pcenter": sigma_pcenter,
         "hf_roll_density": hf_roll,

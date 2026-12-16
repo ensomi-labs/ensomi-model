@@ -17,6 +17,11 @@ from typing import Any
 
 import numpy as np
 
+from .base import (
+    TARGET_PULSE_SIGMA_FRAMES_200,
+    TARGET_ROLL_SIGMA_FRAMES_400,
+    TARGET_TATUM_SIGMA_FRAMES_200,
+)
 from .features import FPS_50, FPS_200, FPS_400, TARGET_SR
 from .synth_dsp import (
     add_stereo_at,
@@ -141,8 +146,8 @@ def _build_bundle(
     sigma_val: float,
     disp_val: float,
     *,
-    pulse_sigma_frames: float = 0.72,
-    tatum_sigma_frames: float = 0.65,
+    pulse_sigma_frames: float = TARGET_PULSE_SIGMA_FRAMES_200,
+    tatum_sigma_frames: float = TARGET_TATUM_SIGMA_FRAMES_200,
 ) -> SynthTargetBundle:
     t200 = max(4, int(math.ceil(duration_s * FPS_200)))
     t400 = t200 * 2
@@ -161,7 +166,12 @@ def _build_bundle(
         k = int(round(vt * FPS_200))
         pulse_mask[max(0, k - 3) : min(t200, k + 4)] = 0.0
 
-    hf_roll = splat_gaussian_events(np.asarray(events["rolls"], dtype=np.float64), FPS_400, t400, sigma_frames=0.80)
+    hf_roll = splat_gaussian_events(
+        np.asarray(events["rolls"], dtype=np.float64),
+        FPS_400,
+        t400,
+        sigma_frames=TARGET_ROLL_SIGMA_FRAMES_400,
+    )
     roll_prob = np.zeros(t400, dtype=np.float32)
     for r_lo, r_hi in events["roll_spans"]:
         roll_prob[max(0, int(math.floor(r_lo * FPS_400))) : min(t400, int(math.ceil(r_hi * FPS_400)))] = 1.0

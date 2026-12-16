@@ -7,11 +7,27 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+import math
 from typing import Protocol, runtime_checkable
 
 import numpy as np
 
 from ..contracts import PhiEvidence, assert_not_holdout
+
+# Canonical target Gaussian kernel widths (in frames) shared by target generation and analytical Hz density scaling.
+TARGET_PULSE_SIGMA_FRAMES_200: float = 0.72
+TARGET_ACCENT_SIGMA_FRAMES_200: float = 0.72
+TARGET_TATUM_SIGMA_FRAMES_200: float = 0.65
+TARGET_ROLL_SIGMA_FRAMES_400: float = 0.80
+DIGITAL_SILENCE_RMS_FLOOR: float = 1e-5
+
+
+def gaussian_peak_to_hz_gain(sigma_frames: float, fps: float) -> float:
+    """Return exact analytical unit-area Gaussian peak-to-Poisson-density factor 1 / (sqrt(2*pi) * sigma_s)."""
+    if sigma_frames <= 0.0 or fps <= 0.0:
+        raise ValueError(f"sigma_frames ({sigma_frames}) and fps ({fps}) must be positive")
+    sigma_s = float(sigma_frames) / float(fps)
+    return 1.0 / (math.sqrt(2.0 * math.pi) * sigma_s)
 
 
 @dataclass(frozen=True)

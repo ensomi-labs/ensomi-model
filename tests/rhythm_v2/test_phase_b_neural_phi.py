@@ -16,8 +16,13 @@ import torch
 
 from ensomi_model.rhythm_v2.contracts import GT_HOLDOUT_TRACK_IDS, GT_TRAIN_TRACK_IDS
 from ensomi_model.rhythm_v2.neural_phi import (
+    DIGITAL_SILENCE_RMS_FLOOR,
     OUTPUT_HEAD_NAMES,
     SYNTH_REGIMES,
+    TARGET_ACCENT_SIGMA_FRAMES_200,
+    TARGET_PULSE_SIGMA_FRAMES_200,
+    TARGET_ROLL_SIGMA_FRAMES_400,
+    TARGET_TATUM_SIGMA_FRAMES_200,
     NeuralPhiConfig,
     NeuralPhiExtractor,
     NeuralPhiExtractorV1,
@@ -27,6 +32,7 @@ from ensomi_model.rhythm_v2.neural_phi import (
     build_colab_notebook_dict,
     export_phi_theta_onnx,
     extract_multirate_features,
+    gaussian_peak_to_hz_gain,
     generate_synthetic_clip,
     run_training,
     write_colab_notebook,
@@ -47,6 +53,7 @@ from ensomi_model.rhythm_v2.neural_phi.eval_holdout import (
 )
 from ensomi_model.rhythm_v2.neural_phi.gt_dataset import (
     CachedGTTrack,
+    _extract_gt_targets_from_rendered,
     load_packed_train_gt_bundle,
     load_train_gt_tracks,
     slice_gt_chunk,
@@ -58,6 +65,7 @@ from ensomi_model.rhythm_v2.neural_phi.losses import (
 from ensomi_model.rhythm_v2.neural_phi.synth_dsp import (
     apply_disperser_stereo,
     hpss_harmonic_residual,
+    splat_gaussian_events,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -365,3 +373,159 @@ def test_phase_b_trained_artifacts_and_gate4_receipt_when_present() -> None:
     assert (PHASE_B_ARTIFACT_DIR / "phi_theta.onnx").is_file()
     assert (PHASE_B_ARTIFACT_DIR / "colab_train_phi_theta.ipynb").is_file()
     assert GT_TRAIN_TRACK_IDS.isdisjoint(GT_HOLDOUT_TRACK_IDS)
+
+
+class _DeterministicLogitStub(torch.nn.Module):
+    """Stub network returning caller-specified constant or per-frame logits for exact unit tests."""
+
+    def __init__(self, pulse_logit: float, tatum_logit: float, roll_d_logit: float, roll_p_logit: float) -> None:
+        super().__init__()
+        self.pulse_logit = float(pulse_logit)
+        self.tatum_logit = float(tatum_logit)
+        self.roll_d_logit = float(roll_d_logit)
+        self.roll_p_logit = float(roll_p_logit)
+
+    def forward_tuple(self, feat_200: torch.Tensor, feat_400: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        bsz, _, t200 = feat_200.shape
+        t400 = feat_400.shape[2]
+        t50 = (t200 + 3) // 4
+        dev = feat_200.device
+        p_l = torch.full((bsz, t200), self.pulse_logit, device=dev)
+        t_l = torch.full((bsz, t200), self.tatum_logit, device=dev)
+        act_l = torch.full((bsz, t200), 3.0, device=dev)
+        sig = torch.full((bsz, t200), 0.012, device=dev)
+        disp = torch.zeros((bsz, t200), device=dev)
+        rd_l = torch.full((bsz, t400), self.roll_d_logit, device=dev)
+        rp_l = torch.full((bsz, t400), self.roll_p_logit, device=dev)
+        sim = torch.zeros((bsz, t50, 32), device=dev)
+        sim[:, :, 0] = 1.0
+        bar_l = torch.full((bsz, t50), -2.0, device=dev)
+        return (p_l, p_l, p_l, t_l, act_l, sig, disp, rd_l, rp_l, sim, bar_l)
+
+
+def test_analytical_hz_formula_and_target_sigma_integral_consistency() -> None:
+    """Guardrail #10: verify 1 / (sqrt(2*pi) * sigma_s) formula and unit-event integral across target sigmas."""
+    import math
+
+    g_pulse = gaussian_peak_to_hz_gain(TARGET_PULSE_SIGMA_FRAMES_200, 200.0)
+    g_accent = gaussian_peak_to_hz_gain(TARGET_ACCENT_SIGMA_FRAMES_200, 200.0)
+    g_tatum = gaussian_peak_to_hz_gain(TARGET_TATUM_SIGMA_FRAMES_200, 200.0)
+    g_roll = gaussian_peak_to_hz_gain(TARGET_ROLL_SIGMA_FRAMES_400, 400.0)
+
+    assert g_pulse == pytest.approx(1.0 / (math.sqrt(2.0 * math.pi) * (0.72 / 200.0)), rel=1e-12)
+    assert g_accent == pytest.approx(g_pulse, rel=1e-12)
+    assert g_tatum == pytest.approx(1.0 / (math.sqrt(2.0 * math.pi) * (0.65 / 200.0)), rel=1e-12)
+    assert g_roll == pytest.approx(1.0 / (math.sqrt(2.0 * math.pi) * (0.80 / 400.0)), rel=1e-12)
+
+    with pytest.raises(ValueError, match="must be positive"):
+        gaussian_peak_to_hz_gain(0.0, 200.0)
+
+    # Fractional sub-frame event splats converted to Hz must integrate to exact event count K
+    fractional_events = np.array([0.2137, 0.7811, 1.4492, 2.1038, 2.8874], dtype=np.float64)
+    k_expected = float(len(fractional_events))
+    for fps, sig_f, gain in (
+        (200.0, TARGET_PULSE_SIGMA_FRAMES_200, g_pulse),
+        (200.0, TARGET_TATUM_SIGMA_FRAMES_200, g_tatum),
+        (400.0, TARGET_ROLL_SIGMA_FRAMES_400, g_roll),
+    ):
+        n_frames = int(3.5 * fps)
+        target_curve = splat_gaussian_events(fractional_events, fps, n_frames, sigma_frames=sig_f)
+        integrated_events = float(np.sum(target_curve * gain) / fps)
+        assert integrated_events == pytest.approx(k_expected, rel=0.015)
+
+    # Verify _extract_gt_targets_from_rendered uses the exact same shared target sigmas
+    rendered_fixture = {
+        "beats": [
+            {"atUs": 500_000, "downbeat": True, "realization": "anchored"},
+            {"atUs": 1_000_000, "downbeat": False, "realization": "anchored"},
+        ],
+        "microEvents": [
+            {"atUs": 1_500_000, "kind": "sub_1_16", "role": "secondary"},
+            {"atUs": 1_530_000, "kind": "sub_1_16", "role": "secondary"},
+        ],
+        "breakRangesUs": [],
+        "epochSummaries": [],
+    }
+    tgts = _extract_gt_targets_from_rendered(rendered_fixture, t200=500, t400=1000, t50=125)
+    assert float(np.sum(tgts["pulse_attack"]) * g_pulse / 200.0) == pytest.approx(2.0, rel=0.015)
+    assert float(np.sum(tgts["accent_heavy"]) * g_accent / 200.0) == pytest.approx(1.0, rel=0.015)
+    assert float(np.sum(tgts["tatum_fine"]) * g_tatum / 200.0) == pytest.approx(4.0, rel=0.025)
+    assert float(np.sum(tgts["hf_roll_density"]) * g_roll / 400.0) == pytest.approx(2.0, rel=0.015)
+
+
+def test_extractor_hz_saturation_non_roll_floor_and_silence_invariants() -> None:
+    """Guardrail #10: verify peak Hz asymptotes, non-roll log-odds floor, silence suppression, and 40 Hz zero-crossing safety."""
+    sr = 44100
+    t = np.arange(sr, dtype=np.float32) / float(sr)
+    # Continuous 40 Hz low-bass sine (80 zero-crossings/s, RMS ~0.035 >> DIGITAL_SILENCE_RMS_FLOOR)
+    bass_40hz = np.stack([0.05 * np.sin(2.0 * np.pi * 40.0 * t)] * 2, axis=1).astype(np.float32)
+    assert float(np.sqrt(np.mean(bass_40hz**2))) > DIGITAL_SILENCE_RMS_FLOOR * 100.0
+
+    g_pulse = gaussian_peak_to_hz_gain(TARGET_PULSE_SIGMA_FRAMES_200, 200.0)
+    g_tatum = gaussian_peak_to_hz_gain(TARGET_TATUM_SIGMA_FRAMES_200, 200.0)
+    g_roll = gaussian_peak_to_hz_gain(TARGET_ROLL_SIGMA_FRAMES_400, 400.0)
+
+    # 1. Saturated positive logits emit exact analytical Hz gains everywhere (zero 40 Hz zero-crossing dropouts)
+    ext_peak = NeuralPhiExtractorV1(model=_DeterministicLogitStub(25.0, 25.0, 25.0, 25.0))  # type: ignore[arg-type]
+    phi_peak = ext_peak.extract(bass_40hz, sr)
+    phi_peak.validate()
+    assert np.allclose(phi_peak.pulse_attack, g_pulse, rtol=1e-4)
+    assert np.allclose(phi_peak.accent_heavy, g_pulse, rtol=1e-4)
+    assert np.allclose(phi_peak.accent_sec, g_pulse, rtol=1e-4)
+    assert np.allclose(phi_peak.tatum_fine, g_tatum, rtol=1e-4)
+    assert np.allclose(phi_peak.hf_roll_density, g_roll, rtol=1e-4)
+
+    # 2. Pure digital silence suppresses all 5 rate densities, activity, retrigger prob, and novelty to exact 0.0
+    silence = np.zeros((sr * 2, 2), dtype=np.float32)
+    phi_silent = ext_peak.extract(silence, sr)
+    phi_silent.validate()
+    for stream in (
+        "pulse_attack",
+        "accent_heavy",
+        "accent_sec",
+        "tatum_fine",
+        "hf_roll_density",
+        "hf_retrig_wav",
+        "pulse_active",
+        "bar_novelty_50",
+    ):
+        arr = getattr(phi_silent, stream)
+        assert float(np.min(arr)) == 0.0 and float(np.max(arr)) == 0.0, f"Expected exact 0.0 on silence for {stream}"
+
+    # 3. Non-positive roll density logits (<= 0.0) or absent roll-span coherence emit exact 0.0 Hz roll density
+    for rd_logit, rp_logit in ((0.0, 20.0), (-0.5, 20.0), (-12.0, 20.0), (20.0, -30.0)):
+        ext_floor = NeuralPhiExtractorV1(model=_DeterministicLogitStub(0.0, 0.0, rd_logit, rp_logit))  # type: ignore[arg-type]
+        phi_floor = ext_floor.extract(bass_40hz, sr)
+        phi_floor.validate()
+        assert float(np.min(phi_floor.hf_roll_density)) >= 0.0
+        assert float(np.max(phi_floor.hf_roll_density)) < 1e-4
+
+
+def test_extractor_edge_durations_chunking_and_non_negativity() -> None:
+    """Guardrail #10: verify edge durations (25 ms, fractional non-mod-4, crossfade seam) and strict non-negativity."""
+    rng = np.random.default_rng(2026)
+    sr = 44100
+    ext = NeuralPhiExtractorV1(NeuralPhiConfig(batch_chunk_s=2.0))
+
+    for dur_s, start_s in ((0.025, 0.0), (0.313, 0.777), (5.371, 3.14159)):
+        n_samples = max(16, int(round(dur_s * sr)))
+        pcm = (rng.standard_normal((n_samples, 2), dtype=np.float32) * 0.08).astype(np.float32)
+        phi = ext.extract(pcm, sr, start_s=start_s)
+        phi.validate()
+        assert len(phi.times_400) == 2 * len(phi.times_200)
+        assert len(phi.times_50) == (len(phi.times_200) + 3) // 4
+        assert float(phi.times_200[0]) == pytest.approx(start_s, abs=1e-9)
+        for stream in (
+            "pulse_attack",
+            "accent_heavy",
+            "accent_sec",
+            "tatum_fine",
+            "hf_roll_density",
+            "hf_retrig_wav",
+            "pulse_active",
+            "disp_lag_s",
+            "bar_novelty_50",
+        ):
+            vals = getattr(phi, stream)
+            assert bool(np.all(np.isfinite(vals)))
+            assert float(np.min(vals)) >= 0.0, f"Negative value in {stream}"
