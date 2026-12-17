@@ -127,8 +127,8 @@ promising mitigation from being presented as validated.
 
 A follow-up section can state the remaining question, the smallest comparison
 that preserves it, and how the result would change the interpretation. Full
-research branches and Experiment Cards belong to the repository's
-[research-triage workflow](../../.agents/skills/research-triage/SKILL.md). A
+research branches and Pre-Flight Experiment Specs belong to the repository's
+[ensomi-research-guardrails skill](../../.agents/skills/ensomi-research-guardrails/SKILL.md). A
 finished analytical report states the evidence, interpretation, and focused
 next diagnostic without importing the planning structure.
 
