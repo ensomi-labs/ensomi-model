@@ -65,6 +65,10 @@ def test_promotion_decision_rejects_invalid_noise_metadata() -> None:
         evaluate_promotion_decision("hitl_top1", delta=0.1, se=-0.02)
     with pytest.raises(ValueError, match="finite"):
         evaluate_promotion_decision("hitl_top1", delta=float("nan"), se=0.05)
+    with pytest.raises(ValueError, match="finite"):
+        evaluate_promotion_decision("hitl_top1", delta=None, se=0.05)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="finite"):
+        evaluate_promotion_decision("hitl_top1", delta=0.1, se=None)  # type: ignore[arg-type]
 
 
 def test_format_eval_summary_and_holdout_contract() -> None:

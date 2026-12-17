@@ -30,10 +30,13 @@ def metric_role(metric_name: str, roles: dict[str, str] | None = None) -> str:
     return role
 
 
-def _validate_non_negative_finite(value: float, label: str) -> float:
-    val = float(value)
-    if not math.isfinite(val) or val < 0.0:
-        raise ValueError(f"{label} must be finite and >= 0.0, got {value!r}")
+def _to_finite(value: Any, label: str, *, non_negative: bool = False) -> float:
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be finite, got {value!r}") from exc
+    if not math.isfinite(val) or (non_negative and val < 0.0):
+        raise ValueError(f"{label} must be finite{' and >= 0.0' if non_negative else ''}, got {value!r}")
     return val
 
 
@@ -56,12 +59,10 @@ def evaluate_promotion_decision(
             f"Cannot gate or block promotion on diagnostic_only metric {metric_name!r}; "
             f"primary_axis is {PRIMARY_EVAL_AXIS!r}."
         )
-    d_val = float(delta)
-    if not math.isfinite(d_val):
-        raise ValueError(f"delta must be finite, got {delta!r}")
-    eff_se = _validate_non_negative_finite(se, "se")
+    d_val = _to_finite(delta, "delta")
+    eff_se = _to_finite(se, "se", non_negative=True)
     if ckpt_sd is not None:
-        eff_se = max(eff_se, _validate_non_negative_finite(ckpt_sd, "ckpt_sd"))
+        eff_se = max(eff_se, _to_finite(ckpt_sd, "ckpt_sd", non_negative=True))
     if eff_se <= 0.0:
         raise ValueError("Noise floor (se / ckpt_sd) must be strictly > 0.0 for promotion decisions.")
     if abs(d_val) < NOISE_FLOOR_Z * eff_se:
@@ -80,18 +81,16 @@ def format_eval_summary(
     """Validate and format an evaluation summary with explicit roles and ±SE metadata."""
     if primary_axis != PRIMARY_EVAL_AXIS:
         raise ValueError(f"primary_axis must be {PRIMARY_EVAL_AXIS!r}, got {primary_axis!r}")
-    top_ckpt_sd = None if ckpt_sd is None else _validate_non_negative_finite(ckpt_sd, "ckpt_sd")
+    top_ckpt_sd = None if ckpt_sd is None else _to_finite(ckpt_sd, "ckpt_sd", non_negative=True)
     registry = dict(METRIC_ROLES if roles is None else roles)
     formatted: dict[str, dict[str, Any]] = {}
     for name, entry in metrics.items():
         role = metric_role(name, roles=registry)
         raw_val, raw_se = entry.get("value"), entry.get("se")
         raw_sd = entry.get("ckpt_sd", top_ckpt_sd)
-        val = None if raw_val is None else float(raw_val)
-        if val is not None and not math.isfinite(val):
-            raise ValueError(f"Metric {name!r} value must be finite, got {raw_val!r}")
-        se_val = None if raw_se is None else _validate_non_negative_finite(raw_se, f"{name}.se")
-        sd_val = None if raw_sd is None else _validate_non_negative_finite(raw_sd, f"{name}.ckpt_sd")
+        val = None if raw_val is None else _to_finite(raw_val, f"{name}.value")
+        se_val = None if raw_se is None else _to_finite(raw_se, f"{name}.se", non_negative=True)
+        sd_val = None if raw_sd is None else _to_finite(raw_sd, f"{name}.ckpt_sd", non_negative=True)
         display = f"{val:.4f} ± {se_val:.4f}" if (val is not None and se_val is not None) else None
         formatted[name] = {"role": role, "value": val, "se": se_val, "ckpt_sd": sd_val, "formatted": display}
     return {
