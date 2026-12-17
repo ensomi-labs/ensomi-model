@@ -2,68 +2,35 @@
 
 ## Start here
 
-Use `README.md` for the project purpose, the released model and where earlier
-work lives. Inspect the relevant source and nearby tests before editing.
+Use `README.md` for the project purpose, the released model, and where earlier work lives. Inspect the relevant source and nearby tests before editing.
 
 ## Task routing
 
-Use task-specific guidance only when its scope matches the work.
+Use task-specific guidance only when its scope matches the work (Antigravity reads `.agent/skills/`; Codex reads `.agents/skills/`).
 
 | Task | Resource |
 | --- | --- |
-| Repository prose writing, review, trimming, restoration, or comment and documentation coverage | `.agents/skills/ensomi-prose-standard/SKILL.md` |
-| Evidence-backed simplification surveys, dead or duplicate surface audits, and scoped cleanup proposals | `.agents/skills/ensomi-find-simplifications/SKILL.md` |
-| Outgoing-diff test selection, pre-push evidence, force-with-lease safety, or readiness claims | `.agents/skills/ensomi-pre-push-checks/SKILL.md` |
-| Authoring-session, review, PR, change-narration, or reasoning-transcript leakage in durable prose | `.agents/skills/ensomi-trim-cot-leakage/SKILL.md` |
-| Packaged Hydra configs, mapper training presets, inference profiles, config adapters, CLI entrypoints, or Hydra tests | `.agents/skills/hydra-conventions/SKILL.md` |
-| ML research direction, analogue search, hypothesis branching, bounded experiment design, or result evaluation | `.agents/skills/research-triage/SKILL.md` |
-| Planning, briefing, launching or reading an experiment, training run, evaluation or design round; choosing a measure, baseline or decision rule | `.agents/skills/ensomi-research-guardrails/SKILL.md` |
+| Experiment planning, pre-flight spec, metrics/noise floor, briefs, or verification | `.agent/skills/ensomi-research-guardrails/SKILL.md` |
+| Prose writing, review, trimming, and CoT-leakage removal | `.agent/skills/ensomi-prose/SKILL.md` |
+| Evidence-backed simplification surveys, dead/duplicate audits, and `alint` hygiene | `.agent/skills/ensomi-find-simplifications/SKILL.md` |
+| Outgoing-diff test selection, executable gates, and safe git publication | `.agent/skills/ensomi-pre-push-checks/SKILL.md` |
+| Cross-repo shared facts, releases, tags, or Hugging Face uploads | `.agent/skills/ensomi-cross-repo-changes/SKILL.md`, `docs/ecosystem.md` |
+| Legacy R2 Hydra configs only (skip for `rhythm-v2`) | `.agents/skills/hydra-conventions/SKILL.md` |
 | Root-cause analyses, performance investigations, or postmortems | `docs/guides/technical_analysis_writing.md` |
-| A change to something other Ensomi repositories also state or depend on (the released model's files, revision, manifest or licence; versions and pins; protocol messages; generation rules), or a release, tag or Hugging Face upload | `.agents/skills/ensomi-cross-repo-changes/SKILL.md`, with `docs/ecosystem.md` |
-
-## Repository context
-
-- `main` holds the released R2 system (the timing system, the rows model and
-  R2), its model service (`ensomi_model.service`), the ONNX exporter, the V3
-  formulation and the R1 lineage. Mapper v2/v2.1, the earlier timing stack,
-  Control V3 and the older websocket inference endpoint are on the `legacy/v2`
-  branch. `docs/research/README.md` maps earlier work to its refs.
-- `docs/ecosystem.md` says where facts the Ensomi repositories share are
-  defined and what a change affects in the others.
-- Research questions, human decisions and outcomes are recorded in notes that
-  members keep in the private repository `ensomi-labs/commons`, branch
-  `s3d-i/relay-notes`, entry point `RESEARCH.md`. This repository's
-  `relay-notes` branch is an unmaintained snapshot of 2026-10-08. Outside
-  contributors have the reports in `docs/research/`. The `agent-notes` branch is
-  archived read-only at `refs/archive/heads/agent-notes`; do not recreate it or
-  write new Agent Notes.
-- `artifacts/` and `dataset/` are ignored. Generated evaluations, caches,
-  checkpoints, datasets, and run snapshots are not repository sources of truth
-  and may be absent in a fresh clone. Do not scan them broadly unless the user
-  names one.
-- Put durable conclusions and reusable constraints in curated `docs/`
-  documentation.
 
 ## Research guardrails
 
-Agents here have repeated the same research failures under new names. Before
-planning, briefing, launching or reading an experiment, read
-`.agents/skills/ensomi-research-guardrails/SKILL.md` and apply the guardrails
-whose trigger holds. The core:
+`.agent/skills/ensomi-research-guardrails/SKILL.md` (canonical source at `.agents/skills/ensomi-research-guardrails/SKILL.md`) is the single source of truth for empirical discipline, the Pre-Flight Experiment Spec, noise-floor gating, and Lead Judgment.
+Read it before planning, launching, briefing, or interpreting any experiment, and pass its absolute path plus relevant Tier-0 gate commands to every fresh delegated worker (`[relay:subagent]` on line 1).
 
-- A measure decides only after it is shown to recognise the human's labels.
-  Until then it characterises, and the human's screen decides.
-- Measure the seed and checkpoint noise of a decision statistic before setting
-  a margin. Never use a selected checkpoint as the only baseline.
-- Before training on a new input, show with a teacher-forced ablation that the
-  model uses it.
-- Work out what the fixed inputs let the model learn and the evaluation see:
-  supplied head rows, warm start, panel and scope.
-- Before a launch, put the human's contradicting evidence to the human. If the
-  human cannot be reached, run only measurements.
-- Briefs for subagents and Codex agents name the skill instead of copying the rules.
+## Repository context
+
+- `main` holds the released R2 system (`audio_rows/`, `r2/`, `system/`, `service/`, `export/`), V3 formulation, and R1 lineage. Mapper v2/v2.1, earlier timing, and Control V3 live on `legacy/v2`; `docs/research/README.md` maps refs.
+- `docs/ecosystem.md` defines facts shared across Ensomi repositories.
+- Shared skills live canonically in `.agents/skills/` here; run `~/ensomi/bin/sync-skills` after editing them so `.agent/skills/` mirrors across active repos stay in sync.
+- Research notes live in `ensomi-labs/commons`, branch `s3d-i/relay-notes` (`RESEARCH.md`). This repo's `relay-notes` branch is a frozen `2026-10-08` snapshot; `agent-notes` is archived read-only at `refs/archive/heads/agent-notes`.
+- `artifacts/` and `dataset/` are gitignored local state, not sources of truth; do not scan them broadly unless named. Put durable conclusions in curated `docs/`.
 
 ## Verification
 
-Run the smallest relevant check first. Keep accelerator extras explicit for
-model-backed commands: `mps` on Apple Silicon and `cuda` on Linux with NVIDIA.
+Run the smallest relevant check first plus `~/ensomi/bin/check-workspace` when editing docs or skills. Keep accelerator extras explicit for model-backed commands: `mps` on Apple Silicon and `cuda` on Linux with NVIDIA.
