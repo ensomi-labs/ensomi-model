@@ -1,6 +1,6 @@
 ---
 name: hydra-conventions
-description: Apply Ensomi's Hydra architecture when changing packaged configs, mapper training presets, inference profiles, config adapters, CLI entrypoints, or Hydra tests. Use for work that must preserve canonical package-local YAML, typed validation, complete runtime projection, runner-consumption checks, legacy CLI rejection, and import boundaries.
+description: Legacy R2 Hydra configs only; skip for rhythm-v2. Apply Ensomi's Hydra architecture when changing packaged R2 configs, mapper training presets, inference profiles, config adapters, CLI entrypoints, or Hydra tests.
 ---
 
 # Ensomi Hydra Conventions

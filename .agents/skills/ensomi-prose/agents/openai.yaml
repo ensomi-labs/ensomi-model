@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ensomi Prose"
+  short_description: "Preserve contracts while stripping slop and CoT leakage."
+  default_prompt: "Use $ensomi-prose to review or tighten this Ensomi prose, preserving every technical contract and removing filler and authoring-session leakage."

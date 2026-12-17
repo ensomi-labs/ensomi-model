@@ -1,69 +1,38 @@
-# Ensomi Coding Agent Guide
+# Ensomi Coding Agent Guide (`rhythm-v2`)
 
 ## Start here
 
-Use `README.md` for the project purpose, the released model and where earlier
-work lives. Inspect the relevant source and nearby tests before editing.
+Use `README.md` for project scope and released R2 refs. Inspect owning source and nearby tests before editing.
+
+## Gates
+
+Run before committing or claiming `rhythm_v2` work passes:
+- Tier-1 AST & anti-Goodhart gates: `python3 tools/check_rhythm_v2_arch.py`
+- Fast semantic diff lint: `pnpm alint:diff`
+- Cross-file/subsystem semantic audit: `pnpm alint:audit`
+- Unit & gate tests: `PYTHONPATH=src /Users/l/ensomi/ensomi-model/.venv/bin/pytest tests/rhythm_v2/`
+- Workspace docs & skill sync: `~/ensomi/bin/check-workspace`
 
 ## Task routing
 
-Use task-specific guidance only when its scope matches the work.
-
 | Task | Resource |
 | --- | --- |
-| Repository prose writing, review, trimming, restoration, or comment and documentation coverage | `.agents/skills/ensomi-prose-standard/SKILL.md` |
-| Evidence-backed simplification surveys, dead or duplicate surface audits, and scoped cleanup proposals | `.agents/skills/ensomi-find-simplifications/SKILL.md` |
-| Outgoing-diff test selection, pre-push evidence, force-with-lease safety, or readiness claims | `.agents/skills/ensomi-pre-push-checks/SKILL.md` |
-| Authoring-session, review, PR, change-narration, or reasoning-transcript leakage in durable prose | `.agents/skills/ensomi-trim-cot-leakage/SKILL.md` |
-| Packaged Hydra configs, mapper training presets, inference profiles, config adapters, CLI entrypoints, or Hydra tests | `.agents/skills/hydra-conventions/SKILL.md` |
-| ML research direction, analogue search, hypothesis branching, bounded experiment design, or result evaluation | `.agents/skills/research-triage/SKILL.md` |
-| Planning, briefing, launching or reading an experiment, training run, evaluation or design round; choosing a measure, baseline or decision rule | `.agents/skills/ensomi-research-guardrails/SKILL.md` |
+| Experiment planning, pre-flight spec, metrics/noise floor, briefs, or verification | `.agent/skills/ensomi-research-guardrails/SKILL.md` (Codex: `.agents/skills/...`) |
+| Simplification surveys, dead/duplicate audits, `alint` probes & debt harvest | `.agent/skills/ensomi-find-simplifications/SKILL.md` |
+| Outgoing-diff checks, gates, and safe git publication | `.agent/skills/ensomi-pre-push-checks/SKILL.md` |
+| Prose writing, trimming, and CoT-leakage removal | `.agent/skills/ensomi-prose/SKILL.md` |
+| Cross-repo shared facts, pins, licenses, or releases | `.agent/skills/ensomi-cross-repo-changes/SKILL.md`, `docs/ecosystem.md` |
+| Legacy R2 Hydra configs only (skip for `rhythm-v2`) | `.agents/skills/hydra-conventions/SKILL.md` |
 | Root-cause analyses, performance investigations, or postmortems | `docs/guides/technical_analysis_writing.md` |
-| A change to something other Ensomi repositories also state or depend on (the released model's files, revision, manifest or licence; versions and pins; protocol messages; generation rules), or a release, tag or Hugging Face upload | `.agents/skills/ensomi-cross-repo-changes/SKILL.md`, with `docs/ecosystem.md` |
-
-## Repository context
-
-- `main` holds the released R2 system (the timing system, the rows model and
-  R2), its model service (`ensomi_model.service`), the ONNX exporter, the V3
-  formulation and the R1 lineage. Mapper v2/v2.1, the earlier timing stack,
-  Control V3 and the older websocket inference endpoint are on the `legacy/v2`
-  branch. `docs/research/README.md` maps earlier work to its refs.
-- `docs/ecosystem.md` says where facts the Ensomi repositories share are
-  defined and what a change affects in the others.
-- Research questions, human decisions and outcomes are recorded in notes that
-  members keep in the private repository `ensomi-labs/commons`, branch
-  `s3d-i/relay-notes`, entry point `RESEARCH.md`. This repository's
-  `relay-notes` branch is an unmaintained snapshot of 2026-10-08. Outside
-  contributors have the reports in `docs/research/`. The `agent-notes` branch is
-  archived read-only at `refs/archive/heads/agent-notes`; do not recreate it or
-  write new Agent Notes.
-- `artifacts/` and `dataset/` are ignored. Generated evaluations, caches,
-  checkpoints, datasets, and run snapshots are not repository sources of truth
-  and may be absent in a fresh clone. Do not scan them broadly unless the user
-  names one.
-- Put durable conclusions and reusable constraints in curated `docs/`
-  documentation.
 
 ## Research guardrails
 
-Agents here have repeated the same research failures under new names. Before
-planning, briefing, launching or reading an experiment, read
-`.agents/skills/ensomi-research-guardrails/SKILL.md` and apply the guardrails
-whose trigger holds. The core:
+`.agent/skills/ensomi-research-guardrails/SKILL.md` (mirrored at `.agents/skills/ensomi-research-guardrails/SKILL.md`) is the single source of truth for empirical discipline, the Pre-Flight Experiment Spec, `eval_contract.py` (`primary_axis="HITL"`, `±SE`), and Lead Judgment.
+Read it before planning, launching, briefing, or interpreting any experiment, and pass its absolute path plus the `Gates` commands to every fresh delegated worker (`[relay:subagent]` on line 1).
 
-- A measure decides only after it is shown to recognise the human's labels.
-  Until then it characterises, and the human's screen decides.
-- Measure the seed and checkpoint noise of a decision statistic before setting
-  a margin. Never use a selected checkpoint as the only baseline.
-- Before training on a new input, show with a teacher-forced ablation that the
-  model uses it.
-- Work out what the fixed inputs let the model learn and the evaluation see:
-  supplied head rows, warm start, panel and scope.
-- Before a launch, put the human's contradicting evidence to the human. If the
-  human cannot be reached, run only measurements.
-- Briefs for subagents and Codex agents name the skill instead of copying the rules.
+## Repository context
 
-## Verification
-
-Run the smallest relevant check first. Keep accelerator extras explicit for
-model-backed commands: `mps` on Apple Silicon and `cuda` on Linux with NVIDIA.
+- `agy/rhythm-v2` develops the unfolded rhythm-grammar solver, `PhiThetaNet`, and `eval_contract.py` (`src/ensomi_model/rhythm_v2/`). `main` holds released R2 (`r2-1.0.1`); `legacy/v2` holds mapper v2/v2.1.
+- Research notes live in `ensomi-labs/commons`, branch `s3d-i/relay-notes` (`RESEARCH.md`). Do not recreate the archived `agent-notes` branch.
+- `artifacts/` and `dataset/` are gitignored local state, not sources of truth; do not scan broadly unless named.
+- Keep accelerator extras explicit for model-backed commands (`mps` on Apple Silicon, `cuda` on NVIDIA Linux).
