@@ -32,10 +32,8 @@ class L2DecoderParams:
     swing_search_iters: int = 11
 
 
-_SWING_SEC_BLEND, _SWING_MIN_CELL_S, _SWING_MIN_GAIN, _SWING_MIN_DEVIATION = 0.65, 0.14, 1.20, 0.035
-_SWING_GRID2_EXTRA_GAIN, _SWING_GRID2_MIN_PERIOD_S, _MIN_TATUM_S, _STANDARD_TATUM_MIN_S = 0.40, 0.36, 0.055, 0.075
-_FINE_SUBSTRATE_MIN_P99_RATIO, _FINE_SUBSTRATE_MIN_EXCESS = 0.30, 2.0
-_TATUM_SEC_BLEND, _TATUM_DIV_SCREEN_PRIOR, _MAX_SCREENED_SUBSTRATES = 0.50, 0.35, 2
+_SWING_SEC_BLEND, _SWING_MIN_CELL_S, _SWING_MIN_DEVIATION = 0.65, 0.14, 0.035
+_SWING_GRID2_MIN_PERIOD_S, _MIN_TATUM_S, _STANDARD_TATUM_MIN_S = 0.36, 0.055, 0.075
 
 
 def _ms_id(epoch_id: str, q_start: Rational, q_end: Rational, tag: str) -> str:
@@ -141,71 +139,6 @@ def _golden_section_swing_search(phi: PhiEvidence, beat_times_s: np.ndarray, gri
     return round(best_r, 3), best_val - straight_val
 
 
-def _screen_fine_div6_div8(beat_ts: np.ndarray, med_p: float, t200: np.ndarray, fine_env: np.ndarray, med_f: float, fine_p50_floor: float) -> int | None:
-    """Return best persistently voiced fine substrate in `(6, 8)` (`>= _MIN_TATUM_S`), else None."""
-    if t200.size < 8:
-        return None
-    dts_b = np.diff(beat_ts)
-    fine_candidates: list[tuple[float, int]] = []
-    for div_f, new_offs_f in ((6, (1.0 / 6.0, 5.0 / 6.0)), (8, (0.125, 0.375, 0.625, 0.875))):
-        if med_p / float(div_f) < _MIN_TATUM_S:
-            continue
-        new_ts_f = (beat_ts[:-1, None] + dts_b[:, None] * np.asarray(new_offs_f, dtype=np.float64)[None, :]).reshape(-1)
-        if float(np.median(np.interp(new_ts_f, t200, fine_env))) < fine_p50_floor:
-            continue
-        offs = np.arange(1, div_f, dtype=np.float64) / float(div_f)
-        sub_ts = (beat_ts[:-1, None] + dts_b[:, None] * offs[None, :]).reshape(-1)
-        loc_gain_f = float(np.mean(np.interp(sub_ts, t200, fine_env))) - med_f - _TATUM_DIV_SCREEN_PRIOR * float(div_f)
-        fine_candidates.append((loc_gain_f, div_f))
-    if not fine_candidates:
-        return None
-    fine_candidates.sort(key=lambda x: -x[0])
-    return fine_candidates[0][1]
-
-
-def _screen_best_grouping_motif(
-    beat_qs: np.ndarray, beat_ts: np.ndarray, med_p: float, m_num: int, db_mod: int, t200: np.ndarray, motif_env: np.ndarray, med_m: float
-) -> tuple[int, list[int]] | None:
-    """Screen ALL meter-native `GroupingSpec` motifs aligned to `db_mod` via Poisson-aligned per-bar excess."""
-    motifs = _STRUCTURAL_MOTIFS_BY_METER.get(m_num, ())
-    if not motifs:
-        return None
-    feasible = [(b_div, steps) for b_div, steps in motifs if med_p / float(b_div) >= _MIN_TATUM_S]
-    if not feasible:
-        return None
-    if t200.size < 8 or beat_ts.shape[0] < 2:
-        return feasible[0]
-
-    dts_b = np.diff(beat_ts)
-    bg_rate = max(1.45, med_m + 1.0)
-    best_motif: tuple[int, list[int]] | None = None
-    best_sc = -1e9
-    for b_div, steps in feasible:
-        bar_len = sum(steps)
-        head_subs: set[int] = set()
-        acc = 0
-        for st in steps:
-            head_subs.add(acc % bar_len)
-            acc += st
-        head_ts: list[float] = []
-        for bi in range(beat_ts.shape[0] - 1):
-            q_rel = int(beat_qs[bi]) - db_mod
-            t0 = float(beat_ts[bi])
-            dt_i = float(dts_b[bi])
-            for k in range(b_div):
-                if (q_rel * b_div + k) % bar_len in head_subs:
-                    head_ts.append(t0 + (float(k) / float(b_div)) * dt_i)
-        if not head_ts:
-            continue
-        h_vals = np.interp(np.asarray(head_ts, dtype=np.float64), t200, motif_env)
-        # Poisson-aligned per-event reward minus compensator per bar (captures both hit count and precision)
-        sc_m = float(np.sum(np.log1p(np.maximum(0.0, h_vals - med_m) / bg_rate) - 0.85))
-        if sc_m > best_sc:
-            best_sc = sc_m
-            best_motif = (b_div, steps)
-    return best_motif
-
-
 def _screen_epoch_substrate_candidates(
     base_doc: RhythmGrammarDocument,
     ep: L1PulseEpoch,
@@ -214,48 +147,28 @@ def _screen_epoch_substrate_candidates(
     scope_us: tuple[int, int],
     prm: L2DecoderParams,
 ) -> list[list[L2MicroSpan]]:
-    """Screen substrate (`div in {2,3,4}` + fine `{6,8}`) and meter-native `GroupingSpec` candidates."""
+    """Enumerate physiologically feasible L2 substrates & meter-native motifs for `L3Objective` ranking."""
     ordered_beats = sorted(ep_beats, key=lambda x: x.q)
     q_min = ordered_beats[0].q
     q_max = ordered_beats[-1].q + 1
-    beat_qs = np.asarray([b.q for b in ordered_beats], dtype=np.int64)
     beat_ts = np.asarray([b.atUs * 1e-6 for b in ordered_beats], dtype=np.float64)
     med_p = float(np.median(np.diff(beat_ts)))
     eff_clip = (max(int(ep.rangeUs[0]), int(scope_us[0])), min(int(ep.rangeUs[1]), int(scope_us[1])))
     if eff_clip[1] < eff_clip[0]:
         return []
 
-    r1, gain1 = _golden_section_swing_search(phi, beat_ts, 1, prm)
-    r2, gain2 = _golden_section_swing_search(phi, beat_ts, 2, prm)
-    best_swing: SwingSpec | None = None
-    if gain1 > _SWING_MIN_GAIN and abs(r1 - 0.50) >= _SWING_MIN_DEVIATION:
-        best_swing = SwingSpec(gridDiv=1, ratio=r1)
-    if (
-        gain2 > max(_SWING_MIN_GAIN, gain1 + _SWING_GRID2_EXTRA_GAIN)
-        and abs(r2 - 0.50) >= _SWING_MIN_DEVIATION
-        and med_p >= _SWING_GRID2_MIN_PERIOD_S
-    ):
-        best_swing = SwingSpec(gridDiv=2, ratio=r2)
+    r1, _gain1 = _golden_section_swing_search(phi, beat_ts, 1, prm)
+    r2, _gain2 = _golden_section_swing_search(phi, beat_ts, 2, prm)
+    swing_g1 = SwingSpec(gridDiv=1, ratio=r1) if abs(r1 - 0.50) >= _SWING_MIN_DEVIATION else None
+    swing_g2 = (
+        SwingSpec(gridDiv=2, ratio=r2)
+        if abs(r2 - 0.50) >= _SWING_MIN_DEVIATION and med_p >= _SWING_GRID2_MIN_PERIOD_S
+        else None
+    )
 
     gauge = base_doc.gauge_for(ep.id)
     m_num = int(gauge.meter.numerator) if gauge.meter is not None else 4
     db_mod = int(gauge.downbeatModQ) if gauge.downbeatModQ is not None else (q_min % max(1, m_num))
-
-    m200 = (phi.times_200 >= float(beat_ts[0]) - 0.05) & (phi.times_200 <= float(beat_ts[-1]) + med_p)
-    t200 = phi.times_200[m200]
-    fine_env = (
-        phi.tatum_fine[m200].astype(np.float64) + _TATUM_SEC_BLEND * phi.accent_sec[m200].astype(np.float64)
-        if t200.size > 0
-        else np.zeros(1)
-    )
-    med_f = float(np.median(fine_env))
-
-    def _swing_for_div(div_v: int) -> SwingSpec | None:
-        if best_swing is None:
-            return None
-        if (best_swing.gridDiv == 1 and div_v in (2, 4)) or (best_swing.gridDiv == 2 and div_v == 4):
-            return best_swing
-        return None
 
     def _make_div_span(div_v: int, sw: SwingSpec | None, tag_suffix: str = "") -> L2MicroSpan:
         return L2MicroSpan(
@@ -263,50 +176,43 @@ def _screen_epoch_substrate_candidates(
             epochId=ep.id, qStart=Rational(q_min, 1), qEnd=Rational(q_max, 1), divisions=[div_v], swing=sw, clipRangeUs=eff_clip,
         )
 
-    div_candidates: list[tuple[float, int, SwingSpec | None]] = []
-    p99_env = float(np.percentile(fine_env, 99)) if t200.size >= 8 else 0.0
-    fine_p50_floor = max(med_f + _FINE_SUBSTRATE_MIN_EXCESS, _FINE_SUBSTRATE_MIN_P99_RATIO * p99_env)
-    if t200.size >= 8:
-        dts_b = np.diff(beat_ts)
-        for div_d in (2, 3, 4):
-            dt_sub = med_p / float(div_d)
-            if dt_sub < _MIN_TATUM_S:
-                continue
-            offs = np.arange(1, div_d, dtype=np.float64) / float(div_d)
-            if dt_sub < _STANDARD_TATUM_MIN_S:
-                new_offs = np.asarray([0.25, 0.75], dtype=np.float64) if div_d == 4 else offs
-                new_ts = (beat_ts[:-1, None] + dts_b[:, None] * new_offs[None, :]).reshape(-1)
-                if float(np.median(np.interp(new_ts, t200, fine_env))) < fine_p50_floor:
-                    continue
-            sub_ts = (beat_ts[:-1, None] + dts_b[:, None] * offs[None, :]).reshape(-1)
-            loc_gain = float(np.mean(np.interp(sub_ts, t200, fine_env))) - med_f - _TATUM_DIV_SCREEN_PRIOR * float(div_d)
-            div_candidates.append((loc_gain, div_d, _swing_for_div(div_d)))
-
-    div_candidates.sort(key=lambda x: -x[0])
     candidate_spans_sets: list[list[L2MicroSpan]] = []
-    for idx_d, (_g, div_d, sw_use) in enumerate(div_candidates[:_MAX_SCREENED_SUBSTRATES]):
-        candidate_spans_sets.append([_make_div_span(div_d, sw_use)])
-        if idx_d == 0 and sw_use is not None:
-            candidate_spans_sets.append([_make_div_span(div_d, None, "_str")])
+    for div_d in (4, 2, 3):
+        if med_p / float(div_d) < _STANDARD_TATUM_MIN_S:
+            continue
+        candidate_spans_sets.append([_make_div_span(div_d, None)])
+    for div_d in (6, 8):
+        if med_p / float(div_d) < _MIN_TATUM_S:
+            continue
+        candidate_spans_sets.append([_make_div_span(div_d, None)])
+    for div_d in (2, 4):
+        if med_p / float(div_d) < _STANDARD_TATUM_MIN_S:
+            continue
+        if swing_g1 is not None:
+            candidate_spans_sets.append([_make_div_span(div_d, swing_g1, "_sw1")])
+        if div_d == 4 and swing_g2 is not None:
+            candidate_spans_sets.append([_make_div_span(div_d, swing_g2, "_sw2")])
 
-    best_div_f = _screen_fine_div6_div8(beat_ts, med_p, t200, fine_env, med_f, fine_p50_floor)
-    if best_div_f is not None:
-        candidate_spans_sets.append([_make_div_span(best_div_f, None)])
-
-    motif_env = fine_env + phi.accent_heavy[m200].astype(np.float64) if t200.size > 0 else fine_env
-    best_motif = _screen_best_grouping_motif(
-        beat_qs, beat_ts, med_p, m_num, db_mod, t200, motif_env, float(np.median(motif_env))
-    )
-    if best_motif is not None:
-        b_div, steps = best_motif
+    q_mot_start = q_min - ((q_min - db_mod) % max(1, m_num))
+    for b_div, steps in _STRUCTURAL_MOTIFS_BY_METER.get(m_num, ()):
+        if med_p / float(b_div) < _MIN_TATUM_S:
+            continue
         step_tag = "_".join(str(s) for s in steps)
-        q_mot_start = q_min - ((q_min - db_mod) % max(1, m_num))
+        sw_mot = swing_g1 if b_div == 2 else (swing_g2 or swing_g1 if b_div == 4 else None)
         candidate_spans_sets.append([
             L2MicroSpan(
                 id=_ms_id(ep.id, Rational(q_mot_start, 1), Rational(q_max, 1), f"mot_{b_div}_{step_tag}"),
                 epochId=ep.id, qStart=Rational(q_mot_start, 1), qEnd=Rational(q_max, 1), divisions=[1],
-                swing=_swing_for_div(b_div), grouping=GroupingSpec(baseDivision=b_div, steps=list(steps), emitSubdivisions=False), clipRangeUs=eff_clip,
+                swing=None, grouping=GroupingSpec(baseDivision=b_div, steps=list(steps), emitSubdivisions=False), clipRangeUs=eff_clip,
             )
         ])
+        if sw_mot is not None:
+            candidate_spans_sets.append([
+                L2MicroSpan(
+                    id=_ms_id(ep.id, Rational(q_mot_start, 1), Rational(q_max, 1), f"mot_{b_div}_{step_tag}_sw"),
+                    epochId=ep.id, qStart=Rational(q_mot_start, 1), qEnd=Rational(q_max, 1), divisions=[1],
+                    swing=sw_mot, grouping=GroupingSpec(baseDivision=b_div, steps=list(steps), emitSubdivisions=False), clipRangeUs=eff_clip,
+                )
+            ])
 
     return candidate_spans_sets

@@ -5,7 +5,7 @@
   "phase1_eval_contract_loc_delta": 118,
   "target_clean_src_loc": 8000,
   "target_clean_config_fields": 80,
-  "max_package_src_loc": 19845,
+  "max_package_src_loc": 19745,
   "layer_max_loc": {
     "__init__": 126,
     "contracts": 272,
@@ -14,7 +14,7 @@
     "ir": 4825,
     "neural_phi": 7432,
     "objective": 1015,
-    "solver": 3517,
+    "solver": 3417,
     "surface": 384
   },
   "max_config_fields_total": 74,
@@ -29,7 +29,7 @@
     "solver": 5,
     "surface": 0
   },
-  "max_non_synth_magic_floats": 1233,
+  "max_non_synth_magic_floats": 1213,
   "known_legacy_debt": {
     "dead_contract_heads": [],
     "single_use_configs": [],

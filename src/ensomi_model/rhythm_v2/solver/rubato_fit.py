@@ -18,19 +18,13 @@ import numpy as np
 from ..ir import MAX_UNFOLDED_PERIOD_US, MIN_UNFOLDED_PERIOD_US, L1BeatKeyframe, exact_hermite_deriv_bounds, pchip_slopes
 
 
-def choose_rubato_knot_count(total_beats: int, tempo_ratio: float, regime: str) -> int:
+def choose_rubato_knot_count(total_beats: int, tempo_ratio: float, regime: str = "auto") -> int:
     """Allocate sparse `M1b_hermite_v1` knot count `K` (enforcing `K>=3` for `>=2x`, `K>=4` for `>=3x`)."""
+    del regime
     max_k = min(8, total_beats + 1)
     if total_beats <= 1:
         return max(2, total_beats + 1)
-    if regime == "short_bend":
-        k_base = 2 if tempo_ratio < 1.8 else 3
-    elif regime == "live_drift":
-        k_base = min(7, max(3, total_beats // 6 + 1))
-    elif regime == "breathing_arch":
-        k_base = min(7, max(3, total_beats // 6 + 2))
-    else:
-        k_base = min(7, max(3, total_beats // 8 + 2))
+    k_base = min(7, max(3, total_beats // 6 + 2))
     if tempo_ratio >= 3.0:
         k_base = max(k_base, 4)
     elif tempo_ratio >= 2.0:

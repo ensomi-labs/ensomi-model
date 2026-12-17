@@ -47,7 +47,7 @@ _CANDIDATE_TUPLETS: tuple[tuple[Rational, int], ...] = tuple(
     (Rational(span_b, 1), cnt)
     for span_b in range(1, 5)
     for cnt in range(3, 8)
-    if math.gcd(span_b, cnt) == 1 and ((cnt & (cnt - 1)) != 0 or (span_b % 2 == 1))
+    if math.gcd(span_b, cnt) == 1 and ((cnt & (cnt - 1)) != 0 or (span_b > 1 and span_b % 2 == 1))
 )
 _FAST_ROLL_DIVS: tuple[int, ...] = (6, 7, 8, 12, 14, 16, 24, 48)
 _TUPLET_SEC_BLEND, _TUPLET_ATTACK_BLEND, _TUPLET_MIN_TICK_S, _TUPLET_SCREEN_FLOOR = 0.55, 0.45, 0.080, 4.50
@@ -289,7 +289,7 @@ def _decode_l2_with_scores(
     for el in editable_eps:
         ep_beats = beats_by_ep[el.id]
         sub_spans, cur_score, ranked_subs = _select_epoch_substrate_and_swing(
-            working, el, ep_beats, phi, objective, scope_us, soft_hits_us, cur_score, prm, 2 if fast_alt else None
+            working, el, ep_beats, phi, objective, scope_us, soft_hits_us, cur_score, prm, 3 if fast_alt else None
         )
         if ranked_subs:
             ranked_by_ep[el.id] = ranked_subs

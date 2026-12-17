@@ -23,7 +23,7 @@ from ..ir import (
     RenderedBeat, RenderedGrammar, RenderedMicroEvent, RhythmGrammarDocument, render_grammar,
 )
 from ..ir.render import _render_grammar_unchecked
-from .l3_cache import ScopeAcousticCache, get_scope_cache
+from .l3_cache import ScopeAcousticCache, _phi_cache_fingerprint, get_scope_cache
 
 _AFF_BEAT = np.array([0.34, 0.26, 0.24, 0.16], dtype=np.float64) * 0.58
 _AFF_GHEAD = np.array([0.28, 0.30, 0.24, 0.18], dtype=np.float64) * 0.56
@@ -537,7 +537,7 @@ def _evaluate_l3_feature_vector(
     p_aff, p_pa, p_ah, p_as, p_tf = _score_poisson_200_terms(cache, ev_200_t, ev_200_aff, ev_200_sig)
     e_roll_400 = _score_roll_400(phi, cache, fast_400_t)
     l1_key = (
-        id(cache), lo_us, hi_us,
+        id(cache), _phi_cache_fingerprint(phi), lo_us, hi_us,
         tuple((b.epochId, b.atUs) for b in rend.beats if lo_us - 500_000 <= b.atUs <= hi_us + 500_000),
         tuple((type(el).__name__, el.rangeUs, len(el.keyframes) if isinstance(el, L1PulseEpoch) else 0) for el in doc.l1Timeline),
         tuple((k, g.meter.numerator if g.meter is not None else 0) for k, g in sorted(doc.l0Gauges.items())),
