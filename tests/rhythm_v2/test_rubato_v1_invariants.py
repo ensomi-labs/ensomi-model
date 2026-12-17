@@ -17,10 +17,12 @@ from ensomi_model.rhythm_v2.contracts import ClockHypothesis, PhiEvidence, Solve
 from ensomi_model.rhythm_v2.ir import (
     MAX_UNFOLDED_PERIOD_US,
     MIN_UNFOLDED_PERIOD_US,
+    ActiveKernelDoors,
     EpochBoundaryBridgeSpan,
     FreePinLock,
     L0EpochGauge,
     L1BeatKeyframe,
+    L1BreakSpan,
     L1PulseEpoch,
     L2MicroSpan,
     L3HardLocks,
@@ -40,15 +42,13 @@ from ensomi_model.rhythm_v2.ir.canonicalize import _canonicalize_epoch_to_identi
 from ensomi_model.rhythm_v2.objective import L3PhysObjective
 from ensomi_model.rhythm_v2.solver.polish import polish_proposal_document
 from ensomi_model.rhythm_v2.solver.rubato_fit import (
-    DEFAULT_BAR_DRIFT_PARAMS,
-    BarDriftParams,
     auto_log_p_hermite_slopes,
-    build_bar_drift_pchip_keyframes,
     choose_rubato_knot_count,
+    compress_beats_hermite_v1,
     eval_keyframes_beat_times_s,
     fit_hermite_v1_slopes_ls,
 )
-from ensomi_model.rhythm_v2.solver.skeleton_builder import detect_sparse_pchip_ramp_segment
+from ensomi_model.rhythm_v2.solver.switching_dbn import UnifiedSwitchingDBN
 
 BATCH_DIR = Path("/Users/l/ensomi/ensomi-model/artifacts/rhythm-gt-batch-20261214")
 ENSOMI_ROOT = Path("/Users/l/ensomi/ensomi")
@@ -92,7 +92,6 @@ def _make_phi(
         tatum_fine=tf,
         pulse_active=np.full(n200, 0.92, dtype=np.float32),
         sigma_pcenter=np.full(n200, sigma_pcenter_s, dtype=np.float32),
-        disp_lag_s=np.zeros(n200, dtype=np.float32),
         times_400=t400,
         hf_roll_density=np.zeros(n400, dtype=np.float32),
         hf_retrig_wav=np.zeros(n400, dtype=np.float32),
@@ -535,45 +534,47 @@ def test_m1b_hermite_v1_knot_budget_extreme_3x_and_short_dq1_regularization() ->
 
 
 def test_m1b_hermite_v1_regimes_a_b_c_d_and_polish_sigma_pcenter() -> None:
-    """Part 2: Regimes A/B/C/D propose valid M1b_hermite_v1 (no quad_ramp), & polish reads sigma_pcenter + pins."""
-    cfg = SolverV2Config()
-    empty_locks = L3HardLocks()
+    """Part 2: Regimes A/B/C/D propose valid M1b_hermite_v1 (no quad_ramp) via DBN, & polish reads sigma_pcenter + pins."""
+    dbn = UnifiedSwitchingDBN()
 
     # Regime B: Breathing arch (100 -> 132 -> 98 BPM over ~10 s, non-monotonic!)
     p_arch = [0.60 - 0.145 * math.sin(math.pi * i / 18.0) for i in range(18)]
     t_arch = [0.6]
     for p in p_arch:
         t_arch.append(t_arch[-1] + p)
+    dur_arch_us = int(round((t_arch[-1] + 0.8) * 1e6))
     phi_arch = _make_phi(t_arch[-1] + 1.0, t_arch)
-    seg_b = detect_sparse_pchip_ramp_segment(phi_arch, 0, int(round((t_arch[-1] + 0.8) * 1e6)), empty_locks, cfg)
-    assert seg_b is not None, "Regime B breathing arch must be detected!"
-    assert all(kf.interpToNext != "quad_ramp" for kf in seg_b.keyframes)
-    assert any(kf.interpToNext == "pchip" and kf.pinnedRightSlopeUsPerBeat is not None for kf in seg_b.keyframes[:-1])
+    blank_arch = RhythmGrammarDocument(durationUs=dur_arch_us, l1Timeline=[L1BreakSpan(id="b", rangeUs=(0, dur_arch_us))])
+    off_b = dbn.solve(blank_arch, phi_arch, ActiveKernelDoors(scopeUs=(0, dur_arch_us)), top_k=1)[0]
+    assert validate_ir(off_b.document) == []
+    eps_b = [el for el in off_b.document.l1Timeline if isinstance(el, L1PulseEpoch)]
+    assert eps_b and all(kf.interpToNext != "quad_ramp" for kf in eps_b[0].keyframes)
+    assert any(kf.interpToNext == "pchip" and kf.pinnedRightSlopeUsPerBeat is not None for kf in eps_b[0].keyframes[:-1])
 
     # Regime D: Short transitional bend (2.8 s, 6 beats, 95 -> 145 BPM)
     p_short = np.linspace(0.63, 0.41, 6)
     t_short = [0.4]
     for p in p_short:
         t_short.append(t_short[-1] + float(p))
+    dur_short_us = int(round((t_short[-1] + 0.5) * 1e6))
     phi_short = _make_phi(t_short[-1] + 0.6, t_short)
-    seg_d = detect_sparse_pchip_ramp_segment(phi_short, 0, int(round((t_short[-1] + 0.5) * 1e6)), empty_locks, cfg)
-    assert seg_d is not None, "Regime D short bend (< 4.0 s) must be detected!"
-    assert any(kf.interpToNext == "pchip" and kf.pinnedRightSlopeUsPerBeat is not None for kf in seg_d.keyframes[:-1])
+    blank_short = RhythmGrammarDocument(durationUs=dur_short_us, l1Timeline=[L1BreakSpan(id="b", rangeUs=(0, dur_short_us))])
+    off_d = dbn.solve(blank_short, phi_short, ActiveKernelDoors(scopeUs=(0, dur_short_us)), top_k=1)[0]
+    assert validate_ir(off_d.document) == []
+    eps_d = [el for el in off_d.document.l1Timeline if isinstance(el, L1PulseEpoch)]
+    assert eps_d and any(kf.interpToNext == "pchip" and kf.pinnedRightSlopeUsPerBeat is not None for kf in eps_d[0].keyframes[:-1])
 
-    # Regime C: Live-band mild drift (~1.06x wander over 16 beats) vs steady clock (returns None!)
+    # Regime C: Live-band mild drift (~1.06x wander over 16 beats) vs steady clock (2 linear keyframes!)
     p_drift = [0.50 * (1.0 + 0.032 * math.sin(2.0 * math.pi * i / 16.0)) for i in range(16)]
     t_drift = [0.5]
     for p in p_drift:
         t_drift.append(t_drift[-1] + p)
-    phi_drift = _make_phi(t_drift[-1] + 1.0, t_drift)
-    clk_c = ClockHypothesis(period_us=500_000, phase01=0.0, anchor_us=500_000, meter_numerator=4, meter_denominator=4)
-    kfs_c = build_bar_drift_pchip_keyframes(clk_c, 0, int(round((t_drift[-1] + 0.5) * 1e6)), phi_drift, empty_locks)
-    assert kfs_c is not None, "Regime C mild live-band drift must produce bar-level M1b_hermite_v1 keyframes"
-    assert any(kf.pinnedRightSlopeUsPerBeat is not None for kf in kfs_c[:-1])
+    kfs_c = compress_beats_hermite_v1(np.round(np.asarray(t_drift) * 1e6).astype(np.int64), {})
+    assert any(kf.interpToNext == "pchip" and kf.pinnedRightSlopeUsPerBeat is not None for kf in kfs_c[:-1])
 
     t_steady = [0.5 + 0.5 * i for i in range(17)]
-    phi_steady = _make_phi(9.5, t_steady)
-    assert build_bar_drift_pchip_keyframes(clk_c, 0, 9_000_000, phi_steady, empty_locks) is None
+    kfs_steady = compress_beats_hermite_v1(np.round(np.asarray(t_steady) * 1e6).astype(np.int64), {})
+    assert len(kfs_steady) == 2 and kfs_steady[0].interpToNext == "linear"
 
     # Polish Mode 2 HITL: ALL knots FreePin-locked on a 12-beat accelerando -> polish optimizes slopes at 0 us pin drift!
     n_acc = 12
@@ -788,21 +789,20 @@ def test_b3_hold_us_pchip_splits_emit_zero_phantom_micro_events() -> None:
                 assert [(m.atUs, m.kind) for m in rr.microEvents] == ref_micro
 
 
-def test_b4_bar_drift_params_dataclass_contract() -> None:
-    """B4 regression: BarDriftParams is frozen, configurable, and drives build_bar_drift_pchip_keyframes."""
-    assert isinstance(DEFAULT_BAR_DRIFT_PARAMS, BarDriftParams)
-    custom = BarDriftParams(min_period_ratio=1.50)
-    p_drift = [0.50 * (1.0 + 0.032 * math.sin(2.0 * math.pi * i / 16.0)) for i in range(16)]
+def test_b4_hermite_v1_compression_residual_cap_and_pin_invariance() -> None:
+    """Residual-capped (<= 3.0 ms) M1b_hermite_v1 compression preserves interior pins at 0 us without linear collapse."""
+    p_drift = [0.50 * (1.0 + 0.14 * math.sin(2.0 * math.pi * i / 20.0)) for i in range(20)]
     t_drift = [0.5]
     for p in p_drift:
         t_drift.append(t_drift[-1] + p)
-    phi_drift = _make_phi(t_drift[-1] + 1.0, t_drift)
-    clk = ClockHypothesis(period_us=500_000, phase01=0.0, anchor_us=500_000, meter_numerator=4, meter_denominator=4)
-    assert build_bar_drift_pchip_keyframes(clk, 0, int(round((t_drift[-1] + 0.5) * 1e6)), phi_drift, L3HardLocks()) is not None
-    assert (
-        build_bar_drift_pchip_keyframes(clk, 0, int(round((t_drift[-1] + 0.5) * 1e6)), phi_drift, L3HardLocks(), params=custom)
-        is None
-    )
+    eb_us = np.round(np.asarray(t_drift) * 1e6).astype(np.int64)
+    pin_us = int(eb_us[7])
+    kfs = compress_beats_hermite_v1(eb_us, {pin_us: ("fp_7", "free_pin")}, max_dev_us=3000.0)
+    assert 3 <= len(kfs) <= 12
+    assert any(kf.atUs == pin_us and kf.pinnedBeatId == "fp_7" for kf in kfs)
+    eval_us = eval_keyframes_beat_times_s(kfs) * 1e6
+    assert float(np.max(np.abs(eval_us - eb_us))) <= 3000.0
+    assert int(round(float(eval_us[7]))) == pin_us and abs(float(eval_us[7]) - float(pin_us)) < 1e-6
 
 
 def test_nb1_zero_beat_carrier_rekeep_3rd_split_and_mixed_layers() -> None:

@@ -92,15 +92,14 @@ def test_phi_theta_model_budget_and_shapes() -> None:
         t50 = (t200 + 3) // 4
         assert out["pulse_attack_logit"].shape == (2, t200)
         assert out["sigma_pcenter"].shape == (2, t200)
-        assert out["disp_lag_s"].shape == (2, t200)
+        assert "disp_lag_s" not in out
         assert out["hf_roll_density_logit"].shape == (2, t200 * 2)
         assert out["roll_prob_400_logit"].shape == (2, t200 * 2)
         assert out["sim_embed_50"].shape == (2, t50, 32)
         assert out["bar_novelty_50_logit"].shape == (2, t50)
 
-        assert float(out["sigma_pcenter"].min()) >= 0.005 - 1e-6
-        assert float(out["sigma_pcenter"].max()) <= 0.045 + 1e-6
-        assert float(out["disp_lag_s"].min()) >= 0.0
+        assert float(out["sigma_pcenter"].detach().min()) >= 0.005 - 1e-6
+        assert float(out["sigma_pcenter"].detach().max()) <= 0.045 + 1e-6
         norms = torch.linalg.norm(out["sim_embed_50"], dim=-1)
         assert torch.allclose(norms, torch.ones_like(norms), atol=1e-4)
 
@@ -138,7 +137,7 @@ def test_synthetic_generator_all_seven_regimes() -> None:
         if regime == "disperser_electronic":
             for s in range(10):
                 c2 = generate_synthetic_clip(700 + s, regime=regime, duration_s=4.0)
-                if float(np.max(c2.disp_lag_s)) >= 0.015:
+                if float(np.max(c2.pulse_attack)) > 0.5:
                     disp_seen = True
                     break
         if regime == "fast_rolls_vs_distractors":
@@ -353,13 +352,11 @@ def test_v02_hpss_disperser_exclusions_and_tempo_slice(tmp_path: Path) -> None:
         bar_index_50=np.zeros(t50, dtype=np.int64),
         bar_mask_50=np.ones(t50, dtype=np.float32),
         variant="clean",
-        disp_lag_s=np.zeros(t200, dtype=np.float32),
-        disp_mask=np.ones(t200, dtype=np.float32),
     )
     chunk = slice_gt_chunk(dummy_track, 0, chunk_s=4.0, tempo_scale=0.80)
     assert chunk["feat_200"].shape == (92, 800)
     assert chunk["feat_400"].shape == (24, 1600)
-    assert float(np.max(chunk["disp_mask"])) == 0.0
+    assert "disp_mask" not in chunk
     assert float(np.max(chunk["roll_mask"])) == 0.0
 
     # Legacy v0.1 model config dict loads with v0.1 defaults (down_kernel=7, nearest)
@@ -400,13 +397,12 @@ class _DeterministicLogitStub(torch.nn.Module):
         t_l = torch.full((bsz, t200), self.tatum_logit, device=dev)
         act_l = torch.full((bsz, t200), 3.0, device=dev)
         sig = torch.full((bsz, t200), 0.012, device=dev)
-        disp = torch.zeros((bsz, t200), device=dev)
         rd_l = torch.full((bsz, t400), self.roll_d_logit, device=dev)
         rp_l = torch.full((bsz, t400), self.roll_p_logit, device=dev)
         sim = torch.zeros((bsz, t50, 32), device=dev)
         sim[:, :, 0] = 1.0
         bar_l = torch.full((bsz, t50), -2.0, device=dev)
-        return (p_l, p_l, p_l, t_l, act_l, sig, disp, rd_l, rp_l, sim, bar_l)
+        return (p_l, p_l, p_l, t_l, act_l, sig, rd_l, rp_l, sim, bar_l)
 
 
 def test_analytical_hz_formula_and_target_sigma_integral_consistency() -> None:
@@ -529,7 +525,6 @@ def test_extractor_edge_durations_chunking_and_non_negativity() -> None:
             "hf_roll_density",
             "hf_retrig_wav",
             "pulse_active",
-            "disp_lag_s",
             "bar_novelty_50",
         ):
             vals = getattr(phi, stream)
@@ -669,8 +664,6 @@ def test_v03_regimes_ten_gt_split_sampling_and_warm_start_16s(tmp_path: Path) ->
         "pulse_active_mask": torch.ones(2, t200_b),
         "sigma_pcenter": torch.where(fake_act > 0.5, torch.full_like(fake_act, 0.022), torch.full_like(fake_act, 0.036)),
         "sigma_mask": torch.ones(2, t200_b),
-        "disp_lag_s": torch.zeros(2, t200_b),
-        "disp_mask": torch.ones(2, t200_b),
         "hf_roll_density": torch.zeros(2, t400_b),
         "roll_prob_400": torch.zeros(2, t400_b),
         "roll_mask": torch.ones(2, t400_b),

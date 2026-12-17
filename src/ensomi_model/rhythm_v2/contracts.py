@@ -97,7 +97,6 @@ class PhiEvidence:
     tatum_fine: np.ndarray
     pulse_active: np.ndarray
     sigma_pcenter: np.ndarray
-    disp_lag_s: np.ndarray
     # 400 Hz (2.5 ms) high-band sub-tatum stream for < 55 ms fast rolls
     times_400: np.ndarray
     hf_roll_density: np.ndarray
@@ -131,13 +130,10 @@ class PhiEvidence:
             "tatum_fine",
             "pulse_active",
             "sigma_pcenter",
-            "disp_lag_s",
         ):
             _check_1d_array(getattr(self, stream_name), stream_name, f32, expected_len=t200)
         _check_bounds(self.pulse_active, "pulse_active", 0.0, 1.0)
         _check_bounds(self.sigma_pcenter, "sigma_pcenter", 0.005, 0.045)
-        if float(np.min(self.disp_lag_s)) < -1e-6:
-            raise ValueError("PhiEvidence.disp_lag_s must be non-negative")
         return t200
 
     def _validate_50hz_and_alignment_streams(self, t400: int) -> None:
@@ -178,8 +174,6 @@ class SolverV2Config:
     max_period_us: int = 2_600_000
     top_k_l1_beam: int = 6
     top_k_offers: int = 3
-    repeat_match_threshold: float = 0.66
-    enable_layer3_surface: bool = False
     max_polish_iters: int = 40
     tatum_denominators: tuple[int, ...] = (1, 2, 3, 4)
     supported_meters: tuple[int, ...] = (2, 3, 4, 5, 6, 7)

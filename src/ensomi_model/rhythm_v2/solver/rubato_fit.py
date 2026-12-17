@@ -1,30 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Ensomi Labs
 
-"""Regularized C1 monotone cubic Hermite (`M1b_hermite_v1`) fitting & projection for Solver v2.
+"""Regularized C1 monotone cubic Hermite (`M1b_hermite_v1`) fitting, compression & projection.
 
-Activates existing `rhythm-grammar-ir.v1` `pinnedRightSlopeUsPerBeat` / `pinnedNextLeftSlopeUsPerBeat`
-fields via fast (< 0.1 ms) prior-regularized closed-form KxK linear least squares with exact
-analytical `H'(u) in [180, 2600] ms` projection and Verifier Check B knot-budget allocation.
+Activates `rhythm-grammar-ir.v1` `pinnedRightSlopeUsPerBeat` / `pinnedNextLeftSlopeUsPerBeat`
+via fast (< 0.1 ms) prior-regularized closed-form KxK linear least squares, exact analytical
+`H'(u) in [180, 2600] ms` projection, and residual-capped (`<= 3.0 ms`) adaptive knot insertion.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
 from typing import Sequence
 
 import numpy as np
 
-from ..contracts import ClockHypothesis, PhiEvidence
-from ..ir import (
-    MAX_UNFOLDED_PERIOD_US,
-    MIN_UNFOLDED_PERIOD_US,
-    L1BeatKeyframe,
-    L3HardLocks,
-    exact_hermite_deriv_bounds,
-    pchip_slopes,
-)
+from ..ir import MAX_UNFOLDED_PERIOD_US, MIN_UNFOLDED_PERIOD_US, L1BeatKeyframe, exact_hermite_deriv_bounds, pchip_slopes
 
 
 def choose_rubato_knot_count(total_beats: int, tempo_ratio: float, regime: str) -> int:
@@ -48,11 +39,8 @@ def choose_rubato_knot_count(total_beats: int, tempo_ratio: float, regime: str) 
 
 
 def auto_log_p_hermite_slopes(
-    q_k: np.ndarray,
-    t_k_us: np.ndarray,
-    *,
-    min_period_us: float = float(MIN_UNFOLDED_PERIOD_US) + 200.0,
-    max_period_us: float = float(MAX_UNFOLDED_PERIOD_US) - 200.0,
+    q_k: np.ndarray, t_k_us: np.ndarray, *,
+    min_period_us: float = float(MIN_UNFOLDED_PERIOD_US), max_period_us: float = float(MAX_UNFOLDED_PERIOD_US),
 ) -> np.ndarray:
     """Compute geometric-mean log-space prior slopes (`v1_Hermite_LogAuto`) with span-asymmetry guard."""
     k_cnt = int(q_k.shape[0])
@@ -68,7 +56,6 @@ def auto_log_p_hermite_slopes(
     for i in range(1, k_cnt - 1):
         u_k[i] = (h[i] * u_d[i - 1] + h[i - 1] * u_d[i]) / (h[i - 1] + h[i])
 
-    # Guardrail #6: damp edge extrapolation when adjacent span-length ratio exceeds 3:1
     max_log_step = math.log(2.5)
     asym_l = max(float(h[0] / h[1]), float(h[1] / h[0]))
     damp_l = 1.0 if asym_l <= 3.0 else (3.0 / asym_l) ** 2
@@ -82,14 +69,7 @@ def auto_log_p_hermite_slopes(
     return np.clip(np.exp(u_k), min_period_us, max_period_us)
 
 
-def _shrink_pair_to_valid_bounds(
-    dy: float,
-    dq: float,
-    m0: float,
-    m1: float,
-    p_lo: float,
-    p_hi: float,
-) -> tuple[float, float]:
+def _shrink_pair_to_valid_bounds(dy: float, dq: float, m0: float, m1: float, p_lo: float, p_hi: float) -> tuple[float, float]:
     mn, mx = exact_hermite_deriv_bounds(dy, dq, m0, m1)
     if p_lo <= mn and mx <= p_hi:
         return m0, m1
@@ -107,33 +87,39 @@ def _shrink_pair_to_valid_bounds(
     return sec + lo_t * (m0 - sec), sec + lo_t * (m1 - sec)
 
 
+def _span_deriv_bounds(dy: float, dq: float, min_period_us: float, max_period_us: float, margin_us: float) -> tuple[float, float]:
+    sec = dy / max(dq, 1.0)
+    eff_m = min(margin_us, 0.25 * max(0.0, sec - min_period_us), 0.25 * max(0.0, max_period_us - sec))
+    return min_period_us + eff_m, max_period_us - eff_m
+
+
 def project_hermite_slopes_strict(
-    q_k: np.ndarray,
-    t_k_us: np.ndarray,
-    m_raw_us: np.ndarray,
-    *,
-    min_period_us: float = float(MIN_UNFOLDED_PERIOD_US),
-    max_period_us: float = float(MAX_UNFOLDED_PERIOD_US),
-    margin_us: float = 200.0,
+    q_k: np.ndarray, t_k_us: np.ndarray, m_raw_us: np.ndarray, *,
+    min_period_us: float = float(MIN_UNFOLDED_PERIOD_US), max_period_us: float = float(MAX_UNFOLDED_PERIOD_US), margin_us: float = 200.0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Project `C1` Hermite slopes strictly onto exact `H'(u) in [min_period_us, max_period_us]`.
 
-    Returns `(m_right_us, m_left_next_us)` per interval (`K - 1`), maintaining exact `C1` equality
-    `m_left_next[k - 1] == m_right[k]` whenever a joint `C1` feasible point exists.
+    Clamps `margin_us` proportionally when a span's secant lies near the legal boundary
+    (e.g., an exact `180,000 us` `FreePin` pair) so slope projection never overshoots.
     """
     k_cnt = int(q_k.shape[0])
     n_sp = k_cnt - 1
-    p_lo = min_period_us + margin_us
-    p_hi = max_period_us - margin_us
-    m_shared = np.clip(np.asarray(m_raw_us, dtype=np.float64).copy(), p_lo, p_hi)
+    m_shared = np.clip(np.asarray(m_raw_us, dtype=np.float64).copy(), min_period_us, max_period_us)
 
     dqs = np.maximum(1.0, np.diff(q_k).astype(np.float64))
     dys = np.diff(t_k_us).astype(np.float64)
+    bounds = [
+        _span_deriv_bounds(float(dys[k]), float(dqs[k]), min_period_us, max_period_us, margin_us)
+        for k in range(n_sp)
+    ]
 
     for _ in range(4):
         all_ok = True
         for k in range(n_sp):
-            c0, c1 = _shrink_pair_to_valid_bounds(float(dys[k]), float(dqs[k]), float(m_shared[k]), float(m_shared[k + 1]), p_lo, p_hi)
+            p_lo_k, p_hi_k = bounds[k]
+            c0, c1 = _shrink_pair_to_valid_bounds(
+                float(dys[k]), float(dqs[k]), float(m_shared[k]), float(m_shared[k + 1]), p_lo_k, p_hi_k
+            )
             if abs(c0 - m_shared[k]) > 1e-6 or abs(c1 - m_shared[k + 1]) > 1e-6:
                 m_shared[k] = c0
                 m_shared[k + 1] = c1
@@ -144,20 +130,18 @@ def project_hermite_slopes_strict(
     m_right = m_shared[:-1].copy()
     m_left_next = m_shared[1:].copy()
     for k in range(n_sp):
-        c0, c1 = _shrink_pair_to_valid_bounds(float(dys[k]), float(dqs[k]), float(m_right[k]), float(m_left_next[k]), p_lo, p_hi)
+        p_lo_k, p_hi_k = bounds[k]
+        c0, c1 = _shrink_pair_to_valid_bounds(
+            float(dys[k]), float(dqs[k]), float(m_right[k]), float(m_left_next[k]), p_lo_k, p_hi_k
+        )
         m_right[k] = c0
         m_left_next[k] = c1
     return m_right, m_left_next
 
 
 def fit_hermite_v1_slopes_ls(
-    q_k: np.ndarray,
-    t_k_us: np.ndarray,
-    q_obs: np.ndarray,
-    t_obs_us: np.ndarray,
-    *,
-    weights: np.ndarray | None = None,
-    prior_slopes_us: np.ndarray | None = None,
+    q_k: np.ndarray, t_k_us: np.ndarray, q_obs: np.ndarray, t_obs_us: np.ndarray, *,
+    weights: np.ndarray | None = None, prior_slopes_us: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Closed-form prior-regularized KxK linear LS for `M1b_hermite_v1` slopes (< 0.1 ms CPU)."""
     k_cnt = int(q_k.shape[0])
@@ -169,7 +153,6 @@ def fit_hermite_v1_slopes_ls(
     if k_cnt < 2 or q_obs.size == 0:
         return project_hermite_slopes_strict(q_k, t_k_us, m_prior_us)
 
-    # Solve in seconds for clean numerical conditioning; regularize toward m_prior (never toward 0!)
     t_k_s = t_k_us.astype(np.float64) * 1e-6
     t_obs_s = t_obs_us.astype(np.float64) * 1e-6
     m_prior_s = m_prior_us * 1e-6
@@ -271,190 +254,103 @@ def eval_keyframes_beat_times_s(keyframes: Sequence[L1BeatKeyframe]) -> np.ndarr
     return np.concatenate(chunks)
 
 
-@dataclass(frozen=True)
-class BarDriftParams:
-    """Configuration for Regime C bar-level `M1b_hermite_v1` drift refinement.
-
-    Centralizes onset-blending, peak-gating, knot/interior snap radii, knot-sparsity bounds,
-    and LS observation weighting so live-band drift detection stays explicit and configurable.
-    """
-
-    min_segment_duration_s: float = 5.0
-    min_segment_beats: int = 12
-    min_onset_frames_200hz: int = 100
-    accent_heavy_weight: float = 0.55
-    min_onset_peak_abs: float = 2.0
-    min_onset_peak_median_ratio: float = 1.8
-    knot_snap_max_radius_s: float = 0.065
-    knot_snap_period_frac: float = 0.20
-    obs_snap_max_radius_s: float = 0.055
-    obs_snap_period_frac: float = 0.18
-    min_bar_step_beats: int = 4
-    max_bar_intervals: int = 6
-    min_knot_count: int = 3
-    min_period_ratio: float = 1.03
-    min_peak_dev_s: float = 0.012
-    max_obs_weight: float = 4.0
-
-
-DEFAULT_BAR_DRIFT_PARAMS = BarDriftParams()
-
-
-def _snap_target_to_onset_peak(
-    t_target_s: float,
-    t200: np.ndarray,
-    ons: np.ndarray,
-    med_ons: float,
-    radius_s: float,
-    params: BarDriftParams = DEFAULT_BAR_DRIFT_PARAMS,
-) -> tuple[float, float]:
-    """Snap a target beat timestamp to the strongest local onset peak exceeding `params` salience floors."""
-    i0 = int(np.searchsorted(t200, t_target_s - radius_s, side="left"))
-    i1 = int(np.searchsorted(t200, t_target_s + radius_s, side="right"))
-    if i1 <= i0:
-        return t_target_s, 0.0
-    sub_o = ons[i0:i1]
-    pk_i = int(np.argmax(sub_o))
-    pk_val = float(sub_o[pk_i])
-    min_prominence = max(params.min_onset_peak_abs, params.min_onset_peak_median_ratio * med_ons)
-    if pk_val < min_prominence:
-        return t_target_s, 0.0
-    return float(t200[i0 + pk_i]), pk_val
-
-
-def _collect_bar_drift_observations(
-    n_beats: int,
-    p_s: float,
-    q_arr: np.ndarray,
-    t_arr: np.ndarray,
-    t200: np.ndarray,
-    ons: np.ndarray,
-    med_ons: float,
-    params: BarDriftParams,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    """Snap interior beat positions around bar-knot interpolation for regularized Hermite LS."""
-    obs_radius_s = min(params.obs_snap_max_radius_s, params.obs_snap_period_frac * p_s)
-    obs_qs: list[float] = []
-    obs_ts: list[float] = []
-    obs_ws: list[float] = []
-    med_floor = max(med_ons, 1.0)
-    for q_i in range(n_beats + 1):
-        t_est_s = float(np.interp(float(q_i), q_arr, t_arr)) * 1e-6
-        t_sn_s, conf = _snap_target_to_onset_peak(t_est_s, t200, ons, med_ons, obs_radius_s, params)
-        if conf > 0.0:
-            obs_qs.append(float(q_i))
-            obs_ts.append(t_sn_s * 1_000_000.0)
-            obs_ws.append(min(params.max_obs_weight, conf / med_floor))
-    weights_arr = np.asarray(obs_ws, dtype=np.float64) if obs_ws else None
-    return np.asarray(obs_qs, dtype=np.float64), np.asarray(obs_ts, dtype=np.float64), weights_arr
-
-
-def build_bar_drift_pchip_keyframes(
-    clock: ClockHypothesis,
-    seg_lo_us: int,
-    seg_hi_us: int,
-    phi: PhiEvidence,
-    hard_locks: L3HardLocks,
-    *,
-    params: BarDriftParams = DEFAULT_BAR_DRIFT_PARAMS,
-    min_ratio: float | None = None,
-    min_peak_dev_s: float | None = None,
-) -> list[L1BeatKeyframe] | None:
-    """Build bar-level `M1b_hermite_v1` drift refinement for Regime C live-band / gentle breathing epochs."""
-    eff_min_ratio = params.min_period_ratio if min_ratio is None else float(min_ratio)
-    eff_min_peak_dev_s = params.min_peak_dev_s if min_peak_dev_s is None else float(min_peak_dev_s)
-    dur_s = float(seg_hi_us - seg_lo_us) * 1e-6
-    if dur_s < params.min_segment_duration_s:
+def _find_unbeat_violating_beat(
+    eval_ts_us: np.ndarray,
+    unbeats_us: Sequence[tuple[int, int]],
+) -> int | None:
+    if not unbeats_us:
         return None
-    p_us = int(clock.period_us)
-    p_s = float(p_us) * 1e-6
-    k_first = int(math.ceil((seg_lo_us - int(clock.anchor_us)) / float(p_us)))
-    t_first = int(clock.anchor_us) + k_first * p_us
-    if t_first > seg_hi_us:
-        return None
-    n_beats = (seg_hi_us - t_first) // p_us
-    if n_beats < params.min_segment_beats:
-        return None
+    bt_i = np.round(eval_ts_us).astype(np.int64)
+    for at_u, rad_u in unbeats_us:
+        if rad_u <= 0:
+            continue
+        bad = np.where(np.abs(bt_i - int(at_u)) < int(rad_u))[0]
+        if bad.size > 0:
+            return int(bad[0])
+    return None
 
-    m200 = (phi.times_200 >= seg_lo_us * 1e-6) & (phi.times_200 <= seg_hi_us * 1e-6)
-    t200 = phi.times_200[m200]
-    if t200.shape[0] < params.min_onset_frames_200hz:
-        return None
-    ons = (
-        phi.pulse_attack[m200].astype(np.float64)
-        + params.accent_heavy_weight * phi.accent_heavy[m200].astype(np.float64)
-    )
-    med_ons = float(np.median(ons))
-    knot_radius_s = min(params.knot_snap_max_radius_s, params.knot_snap_period_frac * p_s)
 
-    pins: list[tuple[int, str, str]] = sorted(
-        [(int(fp.atUs), str(fp.beatId), "free_pin") for fp in hard_locks.freePins if seg_lo_us <= int(fp.atUs) <= seg_hi_us]
-        + [(int(cs.atUs), str(cs.beatId), "cue_snap") for cs in hard_locks.cueSnaps if seg_lo_us <= int(cs.atUs) <= seg_hi_us],
-        key=lambda x: x[0],
-    )
-    pin_by_q: dict[int, tuple[int, str, str]] = {}
-    for pt, pid, pk in pins:
-        q_p = max(0, min(n_beats, int(round(float(pt - t_first) / float(p_us)))))
-        if q_p not in pin_by_q:
-            pin_by_q[q_p] = (pt, pid, pk)
-
-    bar_step = max(params.min_bar_step_beats, int(clock.meter_numerator or params.min_bar_step_beats))
-    if n_beats // bar_step > params.max_bar_intervals:
-        bar_step = max(bar_step, int(math.ceil(float(n_beats) / float(params.max_bar_intervals))))
-    knot_qs = sorted(set(range(0, n_beats, bar_step)) | {0, n_beats} | set(pin_by_q.keys()))
-    if len(knot_qs) < params.min_knot_count:
-        return None
-
-    knot_ts_us: list[int] = []
-    devs_s: list[float] = []
-    for q_k in knot_qs:
-        if q_k in pin_by_q:
-            t_k = pin_by_q[q_k][0]
-            devs_s.append(abs(float(t_k - (t_first + q_k * p_us)) * 1e-6))
-            knot_ts_us.append(t_k)
-        else:
-            t_lin_s = float(t_first + q_k * p_us) * 1e-6
-            t_sn_s, conf = _snap_target_to_onset_peak(t_lin_s, t200, ons, med_ons, knot_radius_s, params)
-            t_u = max(seg_lo_us, min(seg_hi_us, int(round(t_sn_s * 1_000_000.0))))
-            devs_s.append(abs(t_sn_s - t_lin_s) if conf > 0.0 else 0.0)
-            knot_ts_us.append(t_u)
-
-    q_arr = np.asarray(knot_qs, dtype=np.float64)
-    t_arr = np.asarray(knot_ts_us, dtype=np.float64)
-    if np.any(np.diff(t_arr) <= 0.0):
-        return None
-    secs = np.diff(t_arr) / np.diff(q_arr)
-    if np.any((secs < MIN_UNFOLDED_PERIOD_US) | (secs > MAX_UNFOLDED_PERIOD_US)):
-        return None
-    ratio_span = float(np.max(secs) / max(float(np.min(secs)), 1.0))
-    if ratio_span < eff_min_ratio or max(devs_s, default=0.0) < eff_min_peak_dev_s:
-        return None
-
-    obs_qs_arr, obs_ts_arr, obs_ws_arr = _collect_bar_drift_observations(
-        n_beats, p_s, q_arr, t_arr, t200, ons, med_ons, params
-    )
-    m_right, m_left_next = fit_hermite_v1_slopes_ls(q_arr, t_arr, obs_qs_arr, obs_ts_arr, weights=obs_ws_arr)
-
+def _build_hermite_kfs_for_knots(
+    eb_us: np.ndarray,
+    sorted_idxs: list[int],
+    locks_by_us: dict[int, tuple[str | None, str]],
+) -> tuple[list[L1BeatKeyframe], np.ndarray]:
+    n_eb = int(eb_us.shape[0])
+    q_k = np.asarray(sorted_idxs, dtype=np.float64)
+    t_k_us = eb_us[sorted_idxs].astype(np.float64)
+    q_obs = np.arange(n_eb, dtype=np.float64)
+    m_right, m_left_next = fit_hermite_v1_slopes_ls(q_k, t_k_us, q_obs, eb_us.astype(np.float64))
+    n_k = len(sorted_idxs)
     kfs: list[L1BeatKeyframe] = []
-    for idx_i, (q_k, t_u) in enumerate(zip(knot_qs, knot_ts_us)):
-        pid, pk = (pin_by_q[q_k][1], pin_by_q[q_k][2]) if q_k in pin_by_q else (None, "none")
-        is_last = idx_i == len(knot_qs) - 1
+    for k_pos, bi in enumerate(sorted_idxs):
+        t_u = int(eb_us[bi])
+        pid, lk = locks_by_us.get(t_u, (None, "none"))
+        is_last = k_pos == n_k - 1
         kfs.append(
             L1BeatKeyframe(
-                qRef=int(q_k),
-                atUs=int(t_u),
-                interpToNext="linear" if is_last else "pchip",
-                pinnedRightSlopeUsPerBeat=None if is_last else float(m_right[idx_i]),
-                pinnedNextLeftSlopeUsPerBeat=None if is_last else float(m_left_next[idx_i]),
-                pinnedBeatId=pid,
-                lockKind=pk,
-                downbeat=(idx_i == 0),
+                qRef=int(bi), atUs=t_u, interpToNext="linear" if is_last else "pchip",
+                pinnedRightSlopeUsPerBeat=None if is_last else float(m_right[k_pos]),
+                pinnedNextLeftSlopeUsPerBeat=None if is_last else float(m_left_next[k_pos]),
+                downbeat=(k_pos == 0), pinnedBeatId=pid, lockKind=lk,
             )
         )
+    return kfs, eval_keyframes_beat_times_s(kfs) * 1_000_000.0
 
-    if hard_locks.unbeatLocks:
-        bt_us = np.round(eval_keyframes_beat_times_s(kfs) * 1_000_000.0).astype(np.int64)
-        for ub in hard_locks.unbeatLocks:
-            if ub.hardRadiusUs > 0 and bool(np.any(np.abs(bt_us - int(ub.atUs)) < int(ub.hardRadiusUs))):
-                return None
+
+def compress_beats_hermite_v1(
+    eb_us: np.ndarray, locks_by_us: dict[int, tuple[str | None, str]], unbeats_us: Sequence[tuple[int, int]] = (), *,
+    max_dev_us: float = 3_000.0, max_knots: int = 14,
+) -> list[L1BeatKeyframe]:
+    """Compress an exact legal beat sequence into linear or `<= 3 ms` `M1b_hermite_v1` keyframes.
+
+    Preserves every locked timestamp in `locks_by_us` (`FreePin`, `CueSnap`, `Keep`) at `0 us`
+    by including all locked beat indices as mandatory keyframes and refusing linear collapse
+    whenever interior locked beats exist.
+    """
+    n_eb = int(eb_us.shape[0])
+    t0 = int(eb_us[0])
+    p0_id, p0_lk = locks_by_us.get(t0, (None, "none"))
+    if n_eb == 1:
+        return [L1BeatKeyframe(qRef=0, atUs=t0, interpToNext="linear", downbeat=True, pinnedBeatId=p0_id, lockKind=p0_lk)]
+
+    t_end = int(eb_us[-1])
+    pe_id, pe_lk = locks_by_us.get(t_end, (None, "none"))
+    mandatory = {0, n_eb - 1} | {idx for idx, t_v in enumerate(eb_us.tolist()) if int(t_v) in locks_by_us}
+    dts = np.diff(eb_us).astype(np.float64)
+    min_dt = max(1.0, float(np.min(dts)))
+    max_dt = float(np.max(dts))
+    mean_dt = float(t_end - t0) / float(n_eb - 1)
+
+    if (
+        len(mandatory) == 2
+        and MIN_UNFOLDED_PERIOD_US <= mean_dt <= MAX_UNFOLDED_PERIOD_US
+        and (max_dt / min_dt) <= 1.015
+    ):
+        lin_us = np.linspace(float(t0), float(t_end), n_eb, dtype=np.float64)
+        if float(np.max(np.abs(eb_us.astype(np.float64) - lin_us))) <= min(2_500.0, max_dev_us):
+            if _find_unbeat_violating_beat(lin_us, unbeats_us) is None:
+                return [
+                    L1BeatKeyframe(qRef=0, atUs=t0, interpToNext="linear", downbeat=True, pinnedBeatId=p0_id, lockKind=p0_lk),
+                    L1BeatKeyframe(qRef=n_eb - 1, atUs=t_end, interpToNext="linear", pinnedBeatId=pe_id, lockKind=pe_lk),
+                ]
+
+    k_init = choose_rubato_knot_count(n_eb - 1, max_dt / min_dt, "breathing_arch")
+    raw_init = [int(x) for x in np.round(np.linspace(0, n_eb - 1, k_init))]
+    interior_mand = mandatory - {0, n_eb - 1}
+    knot_set = set(mandatory) | {bi for bi in raw_init if all(abs(bi - mq) > 1 for mq in interior_mand)}
+    knot_cap = max(len(knot_set), min(n_eb, int(max_knots)))
+
+    kfs, eval_ts_us = _build_hermite_kfs_for_knots(eb_us, sorted(knot_set), locks_by_us)
+    for _ in range(n_eb):
+        bad_ub = _find_unbeat_violating_beat(eval_ts_us, unbeats_us)
+        if bad_ub is not None and bad_ub not in knot_set:
+            knot_set.add(bad_ub)
+            kfs, eval_ts_us = _build_hermite_kfs_for_knots(eb_us, sorted(knot_set), locks_by_us)
+            continue
+        res_us = np.abs(eval_ts_us - eb_us.astype(np.float64))
+        worst_idx = int(np.argmax(res_us))
+        if float(res_us[worst_idx]) <= max_dev_us or len(knot_set) >= knot_cap or worst_idx in knot_set:
+            break
+        knot_set.add(worst_idx)
+        kfs, eval_ts_us = _build_hermite_kfs_for_knots(eb_us, sorted(knot_set), locks_by_us)
     return kfs

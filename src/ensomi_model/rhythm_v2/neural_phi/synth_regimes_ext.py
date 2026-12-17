@@ -192,7 +192,6 @@ def gen_spoken_and_ambient_breaks(
         bar_beats,
         active_ranges,
         sigma_val,
-        0.0,
         pulse_sigma_frames=0.72,
         tatum_sigma_frames=0.65,
         suppress_break_onsets=suppress_break_onsets,
@@ -391,7 +390,6 @@ def gen_weak_transient_orchestral_and_foley(
         bar_beats,
         [(lo_s, hi_s)],
         sigma_val,
-        0.0,
         pulse_sigma_frames=pulse_sig,
         tatum_sigma_frames=0.82,
     )
@@ -469,7 +467,6 @@ def gen_quiet_foreground_soft_sweeps(
         bar_beats,
         [(0.12, duration_s)],
         0.024 if not has_loud_drop else 0.018,
-        0.0,
         pulse_sigma_frames=0.92,
         tatum_sigma_frames=0.82,
     )
@@ -492,7 +489,7 @@ def gen_pure_lowband_pitch_glides(
     period = 60.0 / bpm
     meter = int(rng.choice([4, 4, 3]))
     use_disp = bool(rng.random() < 0.55)
-    disp_sos, disp_lag_s = (
+    disp_sos, _ = (
         disperser_allpass_sos(sr, float(rng.uniform(54.0, 105.0)), float(rng.uniform(1.6, 3.1)), int(rng.integers(3, 7)))
         if use_disp
         else (None, 0.0)
@@ -544,7 +541,7 @@ def gen_pure_lowband_pitch_glides(
         b_idx += 1
 
     if use_disp and rng.random() < 0.35:
-        buf, disp_lag_s = apply_disperser_stereo(buf, sr, rng, min_lag_ms=35.0, max_lag_ms=105.0)
+        buf, _ = apply_disperser_stereo(buf, sr, rng, min_lag_ms=35.0, max_lag_ms=105.0)
     buf = apply_room_reverb_and_master(buf, rng, sr, hall_prob=0.18)
     return build_bundle_fn(
         "pure_lowband_pitch_glides",
@@ -555,7 +552,6 @@ def gen_pure_lowband_pitch_glides(
         bar_beats,
         [(0.10, duration_s)],
         0.013 if use_disp else 0.010,
-        disp_lag_s,
         pulse_sigma_frames=0.72,
         tatum_sigma_frames=0.66,
     )
@@ -675,7 +671,6 @@ def gen_granular_shimmer_ambient_breaks(
         bar_beats,
         active_ranges,
         sigma_val,
-        0.0,
         pulse_sigma_frames=0.72,
         tatum_sigma_frames=0.65,
         suppress_break_onsets=True,

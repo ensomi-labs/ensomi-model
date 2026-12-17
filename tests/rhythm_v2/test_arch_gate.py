@@ -87,7 +87,7 @@ def test_real_tree_passes_tier1_arch_gate() -> None:
     assert "OK: Tier-1 rhythm_v2 architecture checks passed" in res.stdout
 
 
-def test_real_tree_no_legacy_debt_catches_disp_lag_and_bar_drift_params() -> None:
+def test_real_tree_no_legacy_debt_passes_with_zero_violations() -> None:
     res = subprocess.run(
         [sys.executable, str(ARCH_CHECKER_PATH), "--no-legacy-debt"],
         cwd=str(REPO_ROOT),
@@ -95,12 +95,8 @@ def test_real_tree_no_legacy_debt_catches_disp_lag_and_bar_drift_params() -> Non
         text=True,
         check=False,
     )
-    assert res.returncode == 1
-    assert "[dead-contract-head]" in res.stderr
-    assert "'disp_lag_s'" in res.stderr
-    assert "[config-laundering]" in res.stderr
-    assert "'BarDriftParams'" in res.stderr
-    assert "[downstream-fft]" in res.stderr
+    assert res.returncode == 0, f"check_rhythm_v2_arch.py --no-legacy-debt failed:\n{res.stdout}\n{res.stderr}"
+    assert "OK: Tier-1 rhythm_v2 architecture checks passed" in res.stdout
 
 
 def test_synthetic_negative_cases_for_all_anti_goodhart_rules(tmp_path: Path) -> None:

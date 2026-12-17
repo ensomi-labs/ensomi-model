@@ -3,13 +3,12 @@
 
 """Song-Wide Repeat Graph & Digital-Clock Stability Prior (`SongRepeatGraph`).
 
-Strictly Tier-1 compliant (`numpy` + `np.fft` ONLY, zero `scipy` imports):
-1. Multi-scale (`8, 4, 2, 1`-bar) 50 Hz FFT sliding cosine block matching on
+Pure time-domain NumPy/BLAS implementation (zero `scipy` imports, zero downstream FFTs):
+1. Multi-scale (`8, 4, 2, 1`-bar) 50 Hz strided BLAS sliding cosine block matching on
    `PhiEvidence.sim_embed_50` (`min_similarity = 0.66`).
 2. Two-stage sub-millisecond alignment lock:
-   - Stage A: `+-35 ms` FFT cross-correlation on `PhiEvidence.env_2khz` with parabolic peak fit.
-   - Stage B: `+-60`-sample exact waveform lag lock on `PhiEvidence.sub_wav_44k` and
-     high-transient composite (`sub_wav_44k + hf_retrig_wav`) with parabolic sub-sample lock.
+   - Stage A: `+-35 ms` direct strided cross-correlation on `PhiEvidence.env_2khz` with parabolic peak fit.
+   - Stage B: `+-60`-sample exact waveform lag lock on `PhiEvidence.sub_wav_44k` with parabolic sub-sample lock.
 3. Strict `0 us` protection on all existing `Keep` spans.
 4. Verified digital-clock stability prior (`|drift| < 1.5 ms` over `>= 4` bars).
 """
@@ -17,7 +16,7 @@ Strictly Tier-1 compliant (`numpy` + `np.fft` ONLY, zero `scipy` imports):
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 from typing import Any, Sequence
 
@@ -44,32 +43,32 @@ from ..ir import (
     validate_ir,
 )
 
-
-@dataclass(frozen=True)
-class RepeatGraphConfig:
-    """Calibrated multi-scale 50 Hz cosine matching and sub-ms lag-lock hyperparameters."""
-
-    scale_offset_8bar: float = -0.08
-    scale_offset_4bar: float = -0.04
-    scale_offset_2bar: float = 0.00
-    scale_offset_1bar: float = 0.06
-    seed_exclusion_bars: float = 0.45
-    min_peak_distance_ratio: float = 0.85
-    max_occupied_overlap: float = 0.25
-    coarse_env_max_shift_s: float = 0.035
-    fine_wave_max_shift_samples: int = 60
-    fine_wave_min_corr: float = 0.45
-    min_env_corr_1bar: float = 0.48
-    min_env_corr_2bar: float = 0.36
-    min_env_corr_long: float = 0.25
+_SCALE_OFFSET_8BAR: float = -0.08
+_SCALE_OFFSET_4BAR: float = -0.04
+_SCALE_OFFSET_2BAR: float = 0.00
+_SCALE_OFFSET_1BAR: float = 0.06
+_SEED_EXCLUSION_BARS: float = 0.45
+_MIN_PEAK_DISTANCE_RATIO: float = 0.85
+_MAX_OCCUPIED_OVERLAP: float = 0.25
+_COARSE_ENV_MAX_SHIFT_S: float = 0.035
+_FINE_WAVE_MAX_SHIFT_SAMPLES: int = 60
+_FINE_WAVE_MIN_CORR: float = 0.45
+_MIN_ENV_CORR_1BAR: float = 0.48
+_MIN_ENV_CORR_2BAR: float = 0.36
+_MIN_ENV_CORR_LONG: float = 0.25
 
 
 def _render_ignoring_pending_point_locks(doc: RhythmGrammarDocument) -> RenderedGrammar:
-    if not (doc.l3HardLocks.freePins or doc.l3HardLocks.cueSnaps or doc.l3HardLocks.unbeatLocks):
+    locked_tl_ids = {el.lockedByKeepSpanId for el in doc.l1Timeline if el.lockedByKeepSpanId is not None}
+    mat_keeps = [kl for kl in doc.l3HardLocks.keepLocks if kl.id in locked_tl_ids]
+    if (
+        len(mat_keeps) == len(doc.l3HardLocks.keepLocks)
+        and not (doc.l3HardLocks.freePins or doc.l3HardLocks.cueSnaps or doc.l3HardLocks.unbeatLocks)
+    ):
         return render_grammar(doc)
     view = copy.copy(doc)
     view.l3HardLocks = L3HardLocks(
-        keepLocks=doc.l3HardLocks.keepLocks,
+        keepLocks=mat_keeps,
         clampedBoundariesUs=doc.l3HardLocks.clampedBoundariesUs,
     )
     return render_grammar(view)
@@ -105,22 +104,21 @@ def _find_local_peaks_1d(curve: np.ndarray, min_height: float, min_distance: int
     return kept
 
 
-def _fft_sliding_cosine_precomputed(
-    fz: np.ndarray,
-    z_embed: np.ndarray,
-    n_fft: int,
+def _sliding_cosine_similarity(
+    z64: np.ndarray,
     start_idx: int,
     tpl_len: int,
 ) -> np.ndarray:
-    """Exact sliding block cosine similarity using precomputed full-track `fz = rfft(z_embed)`."""
-    t_tot = z_embed.shape[0]
+    """Exact sliding block cosine similarity via BLAS matrix multiply + strided diagonal trace."""
+    t_tot = z64.shape[0]
     n_valid = t_tot - tpl_len + 1
     if n_valid <= 0 or tpl_len < 2:
         return np.zeros(0, dtype=np.float32)
 
-    tpl = z_embed[start_idx : start_idx + tpl_len].astype(np.float64, copy=False)
-    ft = np.fft.rfft(tpl[::-1], n=n_fft, axis=0)
-    conv_sum = np.fft.irfft(np.sum(fz * ft, axis=1), n=n_fft)[tpl_len - 1 : tpl_len - 1 + n_valid]
+    tpl = z64[start_idx : start_idx + tpl_len]
+    prod = z64 @ tpl.T
+    sw = np.lib.stride_tricks.sliding_window_view(prod, tpl_len, axis=0)
+    conv_sum = np.sum(np.diagonal(sw, axis1=1, axis2=2), axis=1)
     return np.clip(conv_sum / float(tpl_len), -1.0, 1.0).astype(np.float32)
 
 
@@ -139,7 +137,6 @@ def _refine_lag_subms(
     seed_start_s: float,
     cand_start_s: float,
     dur_s: float,
-    cfg: RepeatGraphConfig,
 ) -> tuple[float, float]:
     """Two-stage `+-35 ms` `env_2khz` + `+-60`-sample `sub_wav_44k` sub-millisecond alignment lock."""
     sr = float(phi.sr)
@@ -148,7 +145,7 @@ def _refine_lag_subms(
 
     shift_a_s = 0.0
     best_r_env = 0.0
-    max_sh_e = max(2, int(round(cfg.coarse_env_max_shift_s * fps_env)))
+    max_sh_e = max(2, int(round(_COARSE_ENV_MAX_SHIFT_S * fps_env)))
     l_e = int(round(min(dur_s, 6.0) * fps_env))
     i_seed_e = int(round((seed_start_s - phi.start_s) * fps_env))
     i_cand_e = int(round((cand_start_s - phi.start_s) * fps_env))
@@ -160,8 +157,7 @@ def _refine_lag_subms(
         b = b - float(np.mean(b))
         na = float(np.linalg.norm(a)) + 1e-12
         if na > 1e-7:
-            n_fe = 1 << (a.shape[0] + b.shape[0] - 1).bit_length()
-            cc = np.fft.irfft(np.fft.rfft(b, n=n_fe) * np.conj(np.fft.rfft(a, n=n_fe)), n=n_fe)[: 2 * max_sh_e + 1]
+            cc = np.lib.stride_tricks.sliding_window_view(b, l_e) @ a
             nb = float(np.linalg.norm(b[max_sh_e : max_sh_e + l_e])) + 1e-12
             r_arr = cc / (na * nb)
             idx_pk = int(np.argmax(r_arr))
@@ -169,7 +165,7 @@ def _refine_lag_subms(
             shift_a_s = (float(idx_pk - max_sh_e) + _parabolic_peak_offset(r_arr, idx_pk)) / fps_env
 
     aligned_s = cand_start_s + shift_a_s
-    max_sh_w = int(cfg.fine_wave_max_shift_samples)
+    max_sh_w = _FINE_WAVE_MAX_SHIFT_SAMPLES
     l_w = int(round(min(dur_s, 3.0) * sr))
     i_seed_w = int(round((seed_start_s - phi.start_s) * sr))
     i_cand_w = int(round((aligned_s - phi.start_s) * sr))
@@ -184,14 +180,13 @@ def _refine_lag_subms(
         bw -= float(np.mean(bw))
         naw = float(np.linalg.norm(aw)) + 1e-12
         if naw > 1e-6:
-            n_fft = 1 << (aw.shape[0] + bw.shape[0] - 1).bit_length()
-            ccw = np.fft.irfft(np.fft.rfft(bw, n=n_fft) * np.conj(np.fft.rfft(aw, n=n_fft)), n=n_fft)[: 2 * max_sh_w + 1]
+            ccw = np.lib.stride_tricks.sliding_window_view(bw, l_w) @ aw
             center_b = bw[max_sh_w : max_sh_w + l_w]
             nbw = float(np.linalg.norm(center_b - float(np.mean(center_b)))) + 1e-12
             rw_arr = ccw / (naw * nbw)
             iw = int(np.argmax(rw_arr))
             r_pk = float(rw_arr[iw])
-            if r_pk > best_rw and r_pk >= cfg.fine_wave_min_corr:
+            if r_pk > best_rw and r_pk >= _FINE_WAVE_MIN_CORR:
                 best_rw = r_pk
                 shift_b_samp = float(iw - max_sh_w) + _parabolic_peak_offset(rw_arr, iw)
 
@@ -340,9 +335,7 @@ def _build_propagated_match_epoch(
 
 @dataclass(frozen=True)
 class SongRepeatGraph:
-    """Multi-scale 50 Hz FFT + sub-ms waveform alignment repeat matcher implementing `RepeatGraph`."""
-
-    config: RepeatGraphConfig = field(default_factory=RepeatGraphConfig)
+    """Multi-scale 50 Hz cosine + sub-ms waveform alignment repeat matcher implementing `RepeatGraph`."""
 
     def find_matches(
         self,
@@ -357,12 +350,11 @@ class SongRepeatGraph:
         if s_hi_us <= s_lo_us or phi.times_50.shape[0] < 16:
             return ()
 
-        cfg = self.config
         bars, period_us, m_num, m_den, base_div, swing_ratio = _extract_seed_bars_and_substrate(doc, (s_lo_us, s_hi_us))
-        z_embed = phi.sim_embed_50
+        z64 = phi.sim_embed_50.astype(np.float64, copy=False)
         t50 = phi.times_50
         fps_z = (1.0 / float(t50[1] - t50[0])) if t50.shape[0] >= 2 else 50.0
-        t_tot = z_embed.shape[0]
+        t_tot = z64.shape[0]
         bar_dur_s = float(np.median([b1 - b0 for b0, b1 in bars]))
 
         occupied = np.zeros(t_tot, dtype=bool)
@@ -374,7 +366,7 @@ class SongRepeatGraph:
                     protected_us.append((k0, k1))
 
         for p_lo, p_hi in protected_us:
-            margin_s = cfg.seed_exclusion_bars * bar_dur_s if (p_lo == s_lo_us and p_hi == s_hi_us) else 0.0
+            margin_s = _SEED_EXCLUSION_BARS * bar_dur_s if (p_lo == s_lo_us and p_hi == s_hi_us) else 0.0
             i0 = max(0, int(round(((p_lo * 1e-6) - margin_s - phi.start_s) * fps_z)))
             i1 = min(t_tot, int(round(((p_hi * 1e-6) + margin_s - phi.start_s) * fps_z)))
             if i1 > i0:
@@ -382,15 +374,12 @@ class SongRepeatGraph:
 
         tau = float(min_similarity)
         scale_configs = (
-            (8, tau + cfg.scale_offset_8bar),
-            (4, tau + cfg.scale_offset_4bar),
-            (2, tau + cfg.scale_offset_2bar),
-            (1, tau + cfg.scale_offset_1bar),
+            (8, tau + _SCALE_OFFSET_8BAR),
+            (4, tau + _SCALE_OFFSET_4BAR),
+            (2, tau + _SCALE_OFFSET_2BAR),
+            (1, tau + _SCALE_OFFSET_1BAR),
         )
         raw_hits: list[dict[str, Any]] = []
-        max_tpl_len = max(8, int(round((bars[-1][1] - bars[0][0]) * fps_z)) + 4)
-        n_fft_full = 1 << (t_tot + max_tpl_len - 1).bit_length()
-        fz_full = np.fft.rfft(z_embed.astype(np.float64, copy=False), n=n_fft_full, axis=0)
 
         for n_blk, thr_blk in scale_configs:
             if len(bars) < n_blk:
@@ -403,11 +392,11 @@ class SongRepeatGraph:
                 if idx0 + t_len > t_tot:
                     continue
 
-                sim_curve = _fft_sliding_cosine_precomputed(fz_full, z_embed, n_fft_full, idx0, t_len)
-                pks = _find_local_peaks_1d(sim_curve, min_height=thr_blk, min_distance=max(4, int(round(cfg.min_peak_distance_ratio * t_len))))
+                sim_curve = _sliding_cosine_similarity(z64, idx0, t_len)
+                pks = _find_local_peaks_1d(sim_curve, min_height=thr_blk, min_distance=max(4, int(round(_MIN_PEAK_DISTANCE_RATIO * t_len))))
                 for pk in pks:
                     pk_end = min(t_tot, pk + t_len)
-                    if float(np.mean(occupied[pk:pk_end])) > cfg.max_occupied_overlap:
+                    if float(np.mean(occupied[pk:pk_end])) > _MAX_OCCUPIED_OVERLAP:
                         continue
                     occupied[pk:pk_end] = True
                     raw_hits.append(
@@ -424,9 +413,9 @@ class SongRepeatGraph:
         claimed_us = list(protected_us)
         for hit in sorted(raw_hits, key=lambda x: x["cand_st_s"]):
             dur_s = float(hit["seed_en_s"] - hit["seed_st_s"])
-            refined_st_s, r_env = _refine_lag_subms(phi, float(hit["seed_st_s"]), float(hit["cand_st_s"]), dur_s, cfg)
+            refined_st_s, r_env = _refine_lag_subms(phi, float(hit["seed_st_s"]), float(hit["cand_st_s"]), dur_s)
             n_b_hit = int(hit["bar_count"])
-            min_env = cfg.min_env_corr_1bar if n_b_hit == 1 else (cfg.min_env_corr_2bar if n_b_hit == 2 else cfg.min_env_corr_long)
+            min_env = _MIN_ENV_CORR_1BAR if n_b_hit == 1 else (_MIN_ENV_CORR_2BAR if n_b_hit == 2 else _MIN_ENV_CORR_LONG)
             if r_env < min_env:
                 continue
 

@@ -10,6 +10,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .train import TrainConfig
+
 
 def _md_cell(lines: list[str]) -> dict[str, Any]:
     return {"cell_type": "markdown", "metadata": {}, "source": [f"{ln}\n" for ln in lines]}
@@ -35,6 +37,18 @@ def build_colab_notebook_dict(
     chart_chunks: int = 20000,
 ) -> dict[str, Any]:
     """Build a valid nbformat 4 Jupyter notebook ready for 1-click Colab A100/L4 scaling."""
+    validated_cfg = TrainConfig(
+        out_dir=out_drive_dir,
+        device="cuda",
+        max_steps=max_steps,
+        batch_size=batch_size,
+        lr=1.2e-3,
+        synth_clips=synth_clips,
+        chart_chunks=chart_chunks,
+        eval_every=1000,
+        log_every=100,
+        use_amp_cuda=True,
+    )
     cells = [
         _md_cell(
             [
@@ -82,15 +96,15 @@ def build_colab_notebook_dict(
                 "from ensomi_model.rhythm_v2.neural_phi.train import TrainConfig, run_training",
                 "cfg = TrainConfig(",
                 "    out_dir=OUT_DIR,",
-                "    device='cuda',",
-                f"    max_steps={max_steps},",
-                f"    batch_size={batch_size},",
-                "    lr=1.2e-3,",
-                f"    synth_clips={synth_clips},",
-                f"    chart_chunks={chart_chunks},",
-                "    eval_every=1000,",
-                "    log_every=100,",
-                "    use_amp_cuda=True,",
+                f"    device={validated_cfg.device!r},",
+                f"    max_steps={validated_cfg.max_steps},",
+                f"    batch_size={validated_cfg.batch_size},",
+                f"    lr={validated_cfg.lr},",
+                f"    synth_clips={validated_cfg.synth_clips},",
+                f"    chart_chunks={validated_cfg.chart_chunks},",
+                f"    eval_every={validated_cfg.eval_every},",
+                f"    log_every={validated_cfg.log_every},",
+                f"    use_amp_cuda={validated_cfg.use_amp_cuda},",
                 ")",
                 "summary = run_training(cfg)",
                 "print('Best val loss:', summary['best_val_loss'], 'Elapsed s:', summary['train_elapsed_s'])",

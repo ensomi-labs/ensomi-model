@@ -7,7 +7,7 @@ Includes:
 - Class-balanced focal BCE for sparse onset / accent / roll / bar-novelty heads.
 - Exact global-song-offset delta_song marginalization via LogSumExp over [-25, +25] ms
   for ranked chart note-head supervision (zero inferred downbeats).
-- Heteroscedastic uncertainty & dispersion-lag calibration losses.
+- Heteroscedastic P-center uncertainty calibration loss.
 - Multi-bar InfoNCE contrastive loss for L2-normalized 50 Hz `sim_embed_50`.
 """
 
@@ -164,62 +164,6 @@ def multibar_contrastive_loss(
     if used == 0:
         return torch.zeros((), device=device, dtype=dtype)
     return total_loss / float(used)
-
-
-def _weighted_disperser_loss(pred: Tensor, target: Tensor, mask: Tensor) -> tuple[Tensor, float]:
-    """Scale-calibrated SmoothL1 (beta=10 ms) with 4.5x upweighting on active Disperser frames."""
-    m = mask.to(pred.dtype)
-    if float(m.sum().item()) < 1.0:
-        return torch.zeros((), device=pred.device, dtype=pred.dtype), 0.0
-    active_disp = (target > 0.005).to(pred.dtype)
-    w = m * (1.0 + 3.5 * active_disp)
-    raw = F.smooth_l1_loss(pred, target, beta=0.01, reduction="none")
-    loss = (raw * w).sum() / w.sum().clamp(min=1.0)
-    pos_m = m * active_disp
-    pos_sum = float(pos_m.sum().item())
-    mae_ms = (
-        float(((pred - target).abs() * pos_m).sum().item() / pos_sum * 1000.0)
-        if pos_sum >= 1.0
-        else 0.0
-    )
-    return loss, mae_ms
-
-
-def pairwise_disperser_delta_loss(
-    pred_disp: Tensor,
-    clean_idx: Tensor,
-    delta_target: Tensor,
-    pair_mask: Tensor,
-    *,
-    clean_sparse_weight: float = 0.06,
-) -> tuple[Tensor, float]:
-    """Pairwise physical group-delay delta loss: (pred_wet - pred_clean) ~= added_delta_lag_s.
-
-    Eliminates the real-vs-synth domain shortcut without zero-poisoning tracks with native
-    Disperser: cascaded all-pass group delays add linearly regardless of clean baseline lag.
-    """
-    valid_rows = clean_idx >= 0
-    if not bool(valid_rows.any().item()):
-        return torch.zeros((), device=pred_disp.device, dtype=pred_disp.dtype), 0.0
-    wet_rows = torch.nonzero(valid_rows, as_tuple=False).squeeze(-1)
-    cln_rows = clean_idx[wet_rows].long()
-    p_wet = pred_disp[wet_rows]
-    p_cln = pred_disp[cln_rows]
-    d_tgt = delta_target[wet_rows]
-    m = pair_mask[wet_rows].to(pred_disp.dtype)
-    m_sum = float(m.sum().item())
-    if m_sum < 1.0:
-        return torch.zeros((), device=pred_disp.device, dtype=pred_disp.dtype), 0.0
-
-    pred_delta = p_wet - p_cln
-    raw_delta = F.smooth_l1_loss(pred_delta, d_tgt, beta=0.01, reduction="none")
-    # Weak L1 baseline sparsity breaks constant-offset degeneracy (p_cln + c, p_wet + c)
-    # while remaining ~16x weaker than physical delta + synth Disperser supervision.
-    raw_sparse = F.smooth_l1_loss(p_cln, torch.zeros_like(p_cln), beta=0.01, reduction="none")
-    loss_delta = (raw_delta * m).sum() / m.sum().clamp(min=1.0)
-    loss_sparse = (raw_sparse * m).sum() / m.sum().clamp(min=1.0)
-    mae_ms = float(((pred_delta - d_tgt).abs() * m).sum().item() / m_sum * 1000.0)
-    return loss_delta + clean_sparse_weight * loss_sparse, mae_ms
 
 
 def _balanced_pulse_active_loss(
@@ -383,9 +327,6 @@ def _compute_exact_subset_loss(
     l_sigma = (
         F.smooth_l1_loss(preds["sigma_pcenter"][idx], sig_t, beta=0.005, reduction="none") * sig_mask
     ).sum() / sig_mask.sum().clamp(min=1.0)
-    l_disp, disp_mae_ms = _weighted_disperser_loss(
-        preds["disp_lag_s"][idx], batch["disp_lag_s"][idx], batch["disp_mask"][idx]
-    )
     l_contrast = multibar_contrastive_loss(
         preds["sim_embed_50"][idx],
         batch["bar_phase_50"][idx],
@@ -404,7 +345,6 @@ def _compute_exact_subset_loss(
         + 1.2 * (l_roll_d + l_roll_p)
         + 0.8 * l_bar
         + 16.0 * l_sigma
-        + 32.0 * l_disp
         + 0.35 * l_contrast
     )
     metrics = {
@@ -416,11 +356,8 @@ def _compute_exact_subset_loss(
         "l_active": float(l_active.item()),
         "l_break_quiet": float(l_break_quiet.item()),
         "l_roll": float((l_roll_d + l_roll_p).item()),
-        "l_disp": float(l_disp.item()),
         "l_contrast": float(l_contrast.item()),
     }
-    if disp_mae_ms > 0.0:
-        metrics["disp_mae_ms"] = disp_mae_ms
     return exact_total, metrics
 
 
@@ -442,13 +379,8 @@ def _compute_chart_subset_loss(
     ).sum() / active_m.sum().clamp(min=1.0)
 
     # Unverified >=3.5 s osu! chart gaps are NOT labeled as breaks (drop l_chart_break poisoning)
-    l_chart_disp, chart_disp_mae = _weighted_disperser_loss(
-        preds["disp_lag_s"][cidx], batch["disp_lag_s"][cidx], batch["disp_mask"][cidx]
-    )
-    total_chart = 0.90 * l_chart_marg + 0.45 * l_chart_active + 24.0 * l_chart_disp
-    metrics = {"l_chart_marg": float(l_chart_marg.item()), "l_chart_disp": float(l_chart_disp.item())}
-    if chart_disp_mae > 0.0:
-        metrics["chart_disp_mae_ms"] = chart_disp_mae
+    total_chart = 0.90 * l_chart_marg + 0.45 * l_chart_active
+    metrics = {"l_chart_marg": float(l_chart_marg.item())}
     return total_chart, metrics
 
 
@@ -473,18 +405,6 @@ def compute_multitask_loss(
         chart_loss, chart_metrics = _compute_chart_subset_loss(preds_f32, batch, is_chart)
         total = total + chart_loss
         metrics.update(chart_metrics)
-
-    if "disp_pair_clean_idx" in batch:
-        l_disp_delta, disp_delta_mae_ms = pairwise_disperser_delta_loss(
-            preds_f32["disp_lag_s"],
-            batch["disp_pair_clean_idx"],
-            batch["disp_pair_delta_s"],
-            batch["disp_pair_mask"],
-        )
-        total = total + 32.0 * l_disp_delta
-        metrics["l_disp_delta"] = float(l_disp_delta.item())
-        if disp_delta_mae_ms > 0.0:
-            metrics["disp_delta_mae_ms"] = disp_delta_mae_ms
 
     metrics["loss"] = float(total.item())
     return total, metrics

@@ -126,7 +126,6 @@ def _make_valid_phi_evidence(*, retrig_at_400hz: bool = False) -> PhiEvidence:
         tatum_fine=np.full(t200, 0.30, dtype=np.float32),
         pulse_active=np.full(t200, 0.85, dtype=np.float32),
         sigma_pcenter=np.full(t200, 0.012, dtype=np.float32),
-        disp_lag_s=np.zeros(t200, dtype=np.float32),
         times_400=np.arange(t400, dtype=np.float64) * 0.0025,
         hf_roll_density=np.full(t400, 0.10, dtype=np.float32),
         hf_retrig_wav=np.zeros(retrig_len, dtype=np.float32),

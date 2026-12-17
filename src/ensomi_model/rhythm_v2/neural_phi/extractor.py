@@ -115,11 +115,8 @@ class NeuralPhiExtractorV1:
             if path.suffix.lower() == ".onnx":
                 opts = ort.SessionOptions()
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-                self._ort_session = ort.InferenceSession(
-                    str(path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                self._ort_session = ort.InferenceSession(str(path), sess_options=opts, providers=["CPUExecutionProvider"])
             else:
                 self._torch_model = load_phi_theta_checkpoint(path, device=str(self._device))
         else:
@@ -147,12 +144,51 @@ class NeuralPhiExtractorV1:
             f"expected {FEAT_DIM_200_V1} (v1) or {FEAT_DIM_200} (v2)"
         )
 
+    def _unpack_ort_outputs(self, x200: np.ndarray, x400: np.ndarray) -> dict[str, np.ndarray]:
+        """Run ORT inference seamlessly across legacy 7-channel/11-head and current 6-channel/10-head ONNX graphs."""
+        assert self._ort_session is not None
+        ort_names = [o.name for o in self._ort_session.get_outputs()]
+        name_set = set(ort_names)
+        feed = {"feat_200": x200, "feat_400": x400}
+        if all(h in name_set for h in OUTPUT_HEAD_NAMES):
+            outs = self._ort_session.run(list(OUTPUT_HEAD_NAMES), feed)
+            return {k: np.asarray(v[0], dtype=np.float32) for k, v in zip(OUTPUT_HEAD_NAMES, outs, strict=True)}
+
+        raw_outs = self._ort_session.run(None, feed)
+        if len(raw_outs) == 11:
+            kept = (*raw_outs[:6], *raw_outs[7:])
+            return {k: np.asarray(v[0], dtype=np.float32) for k, v in zip(OUTPUT_HEAD_NAMES, kept, strict=True)}
+        if len(raw_outs) == 10:
+            return {k: np.asarray(v[0], dtype=np.float32) for k, v in zip(OUTPUT_HEAD_NAMES, raw_outs, strict=True)}
+
+        # Packed 200 Hz tensor fallback: shape (B, 6 | 7, T200), discarding legacy channel 6 when C == 7
+        by_name = {n: np.asarray(v[0], dtype=np.float32) for n, v in zip(ort_names, raw_outs, strict=True)}
+        packed_200 = next((arr for arr in by_name.values() if arr.ndim == 2 and arr.shape[0] in (6, 7)), None)
+        if packed_200 is None:
+            raise ValueError(f"Unsupported PhiThetaNet ONNX output schema: {ort_names}")
+        sig_ch = packed_200[5]
+        sig_200 = sig_ch if (float(np.min(sig_ch)) >= 0.004 and float(np.max(sig_ch)) <= 0.046) else (
+            np.float32(0.005) + np.float32(0.040) * _sigmoid_np(sig_ch)
+        )
+        out_map: dict[str, np.ndarray] = {
+            "pulse_attack_logit": packed_200[0],
+            "accent_heavy_logit": packed_200[1],
+            "accent_sec_logit": packed_200[2],
+            "tatum_fine_logit": packed_200[3],
+            "pulse_active_logit": packed_200[4],
+            "sigma_pcenter": sig_200.astype(np.float32),
+        }
+        for k in ("hf_roll_density_logit", "roll_prob_400_logit", "sim_embed_50", "bar_novelty_50_logit"):
+            if k not in by_name:
+                raise ValueError(f"Missing required ONNX output '{k}' in {ort_names}")
+            out_map[k] = by_name[k]
+        return out_map
+
     def _run_chunk(self, f200: np.ndarray, f400: np.ndarray) -> dict[str, np.ndarray]:
         x200 = np.ascontiguousarray(f200[None, :, :], dtype=np.float32)
         x400 = np.ascontiguousarray(f400[None, :, :], dtype=np.float32)
         if self._ort_session is not None:
-            outs = self._ort_session.run(list(OUTPUT_HEAD_NAMES), {"feat_200": x200, "feat_400": x400})
-            return {k: np.asarray(v[0], dtype=np.float32) for k, v in zip(OUTPUT_HEAD_NAMES, outs, strict=True)}
+            return self._unpack_ort_outputs(x200, x400)
         assert self._torch_model is not None
         with torch.no_grad():
             t200 = torch.from_numpy(x200).to(self._device)
@@ -180,7 +216,6 @@ class NeuralPhiExtractorV1:
                 "tatum_fine_logit",
                 "pulse_active_logit",
                 "sigma_pcenter",
-                "disp_lag_s",
             )
         }
         w_200 = np.zeros(t200, dtype=np.float32)
@@ -268,7 +303,6 @@ class NeuralPhiExtractorV1:
             tatum_fine=_to_poisson_rate_hz(raw["tatum_fine_logit"], _TATUM_HZ_GAIN, gate_200),
             pulse_active=np.clip(_sigmoid_np(raw["pulse_active_logit"]) * gate_200_macro, 0.0, 1.0).astype(np.float32),
             sigma_pcenter=np.clip(raw["sigma_pcenter"], 0.005, 0.045).astype(np.float32),
-            disp_lag_s=np.maximum(0.0, raw["disp_lag_s"]).astype(np.float32),
             times_400=feats.times_400,
             hf_roll_density=_to_fast_roll_rate_hz(raw["hf_roll_density_logit"], roll_span_prob_400, gate_400),
             hf_retrig_wav=roll_span_prob_400,

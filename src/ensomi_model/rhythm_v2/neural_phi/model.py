@@ -26,7 +26,6 @@ OUTPUT_HEAD_NAMES: tuple[str, ...] = (
     "tatum_fine_logit",
     "pulse_active_logit",
     "sigma_pcenter",
-    "disp_lag_s",
     "hf_roll_density_logit",
     "roll_prob_400_logit",
     "sim_embed_50",
@@ -269,8 +268,8 @@ class PhiThetaNet(nn.Module):
             GatedDilatedTCNBlock(cfg.ch_200, kernel_size=5, dilation=2, dropout=cfg.dropout),
         )
 
-        # 200 Hz multi-task heads (unfolded beat, accents, tatum, pulse_active, sigma_pcenter, disp_lag_s)
-        self.head_200 = nn.Conv1d(cfg.ch_200, 7, kernel_size=1)
+        # 200 Hz multi-task heads (unfolded beat, accents, tatum, pulse_active, sigma_pcenter)
+        self.head_200 = nn.Conv1d(cfg.ch_200, 6, kernel_size=1)
 
         # 400 Hz >2.5 kHz high-band fast-roll branch fused with 200 Hz context
         self.stem_400 = nn.Sequential(
@@ -301,7 +300,6 @@ class PhiThetaNet(nn.Module):
             self.head_200.bias[3] = -2.2  # tatum_fine
             self.head_200.bias[4] = 1.0  # pulse_active (~0.73 prior)
             self.head_200.bias[5] = -1.2  # sigma_pcenter (~0.014 s prior)
-            self.head_200.bias[6] = -3.0  # disp_lag_s (~0.007 s prior)
             self.head_400.bias.fill_(-3.5)
             self.head_bar_novelty_50.bias.fill_(-3.2)
 
@@ -309,7 +307,7 @@ class PhiThetaNet(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
     def forward_tuple(self, feat_200: Tensor, feat_400: Tensor) -> tuple[Tensor, ...]:
-        """ONNX-friendly tuple forward pass returning all 11 PhiEvidence head tensors in canonical order."""
+        """ONNX-friendly tuple forward pass returning all 10 PhiEvidence head tensors in canonical order."""
         t200 = feat_200.shape[2]
         t400 = feat_400.shape[2]
 
@@ -340,7 +338,6 @@ class PhiThetaNet(nn.Module):
         tatum_fine_logit = out_200[:, 3, :]
         pulse_active_logit = out_200[:, 4, :]
         sigma_pcenter = 0.005 + 0.040 * torch.sigmoid(out_200[:, 5, :])
-        disp_lag_s = 0.150 * torch.sigmoid(out_200[:, 6, :])
 
         h400_stem = self.stem_400(feat_400)
         if up_mode == "linear":
@@ -359,7 +356,6 @@ class PhiThetaNet(nn.Module):
             tatum_fine_logit,
             pulse_active_logit,
             sigma_pcenter,
-            disp_lag_s,
             hf_roll_density_logit,
             roll_prob_400_logit,
             sim_50,

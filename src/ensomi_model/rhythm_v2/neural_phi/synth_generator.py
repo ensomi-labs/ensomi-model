@@ -61,7 +61,7 @@ SYNTH_REGIMES: tuple[str, ...] = (
     "granular_shimmer_ambient_breaks",
 )
 
-# Active regimes that do not natively synthesize Disperser; randomly augmented so disp_lag_s generalizes across all timbres
+# Active regimes that do not natively synthesize Disperser; randomly augmented for all-pass group-delay invariance
 _CROSS_REGIME_DISPERSER_NAMES: frozenset[str] = frozenset(
     {
         "drumless_strings_pads",
@@ -94,8 +94,6 @@ class SynthTargetBundle:
     pulse_active_mask: np.ndarray  # (T200,) float32
     sigma_pcenter: np.ndarray  # (T200,) float32
     sigma_mask: np.ndarray  # (T200,) float32
-    disp_lag_s: np.ndarray  # (T200,) float32
-    disp_mask: np.ndarray  # (T200,) float32
     hf_roll_density: np.ndarray  # (T400,) float32
     roll_prob_400: np.ndarray  # (T400,) float32
     roll_mask: np.ndarray  # (T400,) float32
@@ -170,7 +168,6 @@ def _build_bundle(
     bar_beats: list[int],
     active_ranges: list[tuple[float, float]],
     sigma_val: float,
-    disp_val: float,
     *,
     pulse_sigma_frames: float = TARGET_PULSE_SIGMA_FRAMES_200,
     tatum_sigma_frames: float = TARGET_TATUM_SIGMA_FRAMES_200,
@@ -232,8 +229,6 @@ def _build_bundle(
         pulse_active_mask=ones_200.copy(),
         sigma_pcenter=sigma_arr,
         sigma_mask=ones_200.copy(),
-        disp_lag_s=(np.full(t200, float(np.clip(disp_val, 0.0, 0.145)), dtype=np.float32) * pulse_active),
-        disp_mask=ones_200.copy(),
         hf_roll_density=hf_roll,
         roll_prob_400=roll_prob,
         roll_mask=np.ones(t400, dtype=np.float32),
@@ -250,7 +245,7 @@ def _gen_disperser_electronic(rng: np.random.Generator, duration_s: float, sr: i
     buf = np.zeros((n, 2), dtype=np.float32)
     use_disp = bool(rng.random() < 0.78)
     kick_only_disp = bool(use_disp and rng.random() < 0.55)
-    disp_sos, disp_lag_s = (
+    disp_sos, _ = (
         disperser_allpass_sos(sr, float(rng.uniform(55.0, 115.0)), float(rng.uniform(1.5, 3.2)), int(rng.integers(2, 7)))
         if kick_only_disp
         else (None, 0.0)
@@ -300,7 +295,7 @@ def _gen_disperser_electronic(rng: np.random.Generator, duration_s: float, sr: i
     if intro_break > 0.35:
         inject_adversarial_distractors(buf, rng, sr, lo_s=0.0, hi_s=intro_break, kinds=("granular_shimmer", "lfo_warble_2_65hz"))
     if use_disp and disp_sos is None:
-        buf, disp_lag_s = apply_disperser_stereo(buf, sr, rng)
+        buf, _ = apply_disperser_stereo(buf, sr, rng)
     buf = apply_room_reverb_and_master(buf, rng, sr, hall_prob=0.15)
     return _build_bundle(
         "disperser_electronic",
@@ -311,7 +306,6 @@ def _gen_disperser_electronic(rng: np.random.Generator, duration_s: float, sr: i
         bar_beats,
         [(intro_break, duration_s)],
         0.011 if use_disp else 0.008,
-        disp_lag_s,
         pulse_sigma_frames=0.68,
         tatum_sigma_frames=0.62,
     )
@@ -391,7 +385,6 @@ def _gen_drumless_strings_pads(rng: np.random.Generator, duration_s: float, sr: 
         bar_beats,
         [(0.12, active_hi)],
         float(rng.uniform(0.022, 0.036)),
-        0.0,
         pulse_sigma_frames=0.90,
         tatum_sigma_frames=0.80,
     )
@@ -453,7 +446,6 @@ def _gen_acoustic_rubato_solo(rng: np.random.Generator, duration_s: float, sr: i
         bar_beats,
         [(0.12, duration_s)],
         float(rng.uniform(0.016, 0.028)),
-        0.0,
         pulse_sigma_frames=0.88,
         tatum_sigma_frames=0.78,
     )
@@ -502,7 +494,6 @@ def _gen_drumless_flute_guitar(rng: np.random.Generator, duration_s: float, sr: 
         bar_beats,
         [(0.10, duration_s)],
         float(rng.uniform(0.016, 0.028)),
-        0.0,
         pulse_sigma_frames=0.88,
         tatum_sigma_frames=0.78,
     )
@@ -559,7 +550,7 @@ def _gen_jazz_piano_tuplets(rng: np.random.Generator, duration_s: float, sr: int
         bar_i += 1
 
     buf = apply_room_reverb_and_master(buf, rng, sr)
-    return _build_bundle("jazz_piano_tuplets", buf, sr, duration_s, events, bar_beats, [(0.08, duration_s)], 0.014, 0.0)
+    return _build_bundle("jazz_piano_tuplets", buf, sr, duration_s, events, bar_beats, [(0.08, duration_s)], 0.014)
 
 
 def _gen_tempo_ramp_odd_meter(rng: np.random.Generator, duration_s: float, sr: int) -> SynthTargetBundle:
@@ -630,7 +621,6 @@ def _gen_tempo_ramp_odd_meter(rng: np.random.Generator, duration_s: float, sr: i
         bar_beats,
         [(0.08, duration_s)],
         0.009,
-        0.0,
         pulse_sigma_frames=0.68,
         tatum_sigma_frames=0.62,
     )
@@ -684,7 +674,6 @@ def _gen_fast_rolls_vs_distractors(rng: np.random.Generator, duration_s: float, 
         bar_beats,
         [(0.08, duration_s)],
         0.008,
-        0.0,
         pulse_sigma_frames=0.68,
         tatum_sigma_frames=0.62,
     )
@@ -703,7 +692,7 @@ def _gen_break_and_formant_negatives(rng: np.random.Generator, duration_s: float
         kinds=("bass_osc_45hz", "static_loop_m34db", "lfo_warble_2_65hz", "granular_shimmer", "speech_formants"),
     )
     buf = apply_room_reverb_and_master(buf, rng, sr)
-    return _build_bundle("break_and_formant_negatives", buf, sr, duration_s, _empty_events(), [], [], 0.038, 0.0)
+    return _build_bundle("break_and_formant_negatives", buf, sr, duration_s, _empty_events(), [], [], 0.038)
 
 
 def generate_synthetic_clip(
@@ -743,12 +732,7 @@ def generate_synthetic_clip(
     if chosen not in dispatch:
         raise ValueError(f"Unknown synthetic regime {chosen!r}; expected one of {SYNTH_REGIMES}")
     bundle = dispatch[chosen](rng, float(duration_s), int(sr))
-    if chosen in _CROSS_REGIME_DISPERSER_NAMES and float(np.max(bundle.disp_lag_s)) <= 1e-6 and rng.random() < 0.24:
-        wet, lag_s = apply_disperser_stereo(bundle.audio_stereo, bundle.sr, rng, min_lag_ms=22.0, max_lag_ms=105.0)
-        bundle = replace(
-            bundle,
-            audio_stereo=wet,
-            disp_lag_s=(bundle.pulse_active * np.float32(np.clip(lag_s, 0.0, 0.145))).astype(np.float32),
-            disp_mask=np.ones_like(bundle.disp_mask),
-        )
+    if chosen in _CROSS_REGIME_DISPERSER_NAMES and rng.random() < 0.24:
+        wet, _ = apply_disperser_stereo(bundle.audio_stereo, bundle.sr, rng, min_lag_ms=22.0, max_lag_ms=105.0)
+        bundle = replace(bundle, audio_stereo=wet)
     return bundle

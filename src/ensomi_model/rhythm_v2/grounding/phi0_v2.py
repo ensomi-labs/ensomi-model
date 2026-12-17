@@ -6,8 +6,8 @@
 Produces an immutable, validated `PhiEvidence` bundle directly from in-memory
 mono or stereo PCM audio with zero disk/cache side effects:
 - 200 Hz uncensored 4-stream onset densities (`pulse_attack`, `accent_heavy`,
-  `accent_sec`, `tatum_fine`), dispersion-lag tracker (`disp_lag_s`),
-  continuous `pulse_active` posterior, and `sigma_pcenter` uncertainty.
+  `accent_sec`, `tatum_fine`), continuous `pulse_active` posterior, and
+  `sigma_pcenter` uncertainty.
 - 400 Hz >2.5 kHz SNR-gated `hf_roll_density` + zero-phase >2.5 kHz mono
   `hf_retrig_wav` for sub-tatum retrigger coherence (`cPrev`).
 - 50 Hz 32-dim L2-normalized log-Mel + Chroma `sim_embed_50` and multi-scale
@@ -570,7 +570,6 @@ def _extract_200_and_50hz_streams(
     np.ndarray,
     np.ndarray,
     np.ndarray,
-    np.ndarray,
 ]:
     """Single-pass chunked float32 STFT producing all 200 Hz and 50 Hz streams."""
     hop_200 = max(1, int(round(float(sr) / 200.0)))
@@ -666,7 +665,6 @@ def _extract_200_and_50hz_streams(
         tatum_fine,
         pulse_active,
         sigma_pcenter,
-        disp_lag_s,
         times_50,
         sim_embed_50,
         bar_novelty_50,
@@ -710,7 +708,6 @@ class Phi0V2Extractor:
             tatum_fine,
             pulse_active,
             sigma_pcenter,
-            disp_lag_s,
             times_50,
             sim_embed_50,
             bar_novelty_50,
@@ -727,7 +724,6 @@ class Phi0V2Extractor:
             tatum_fine=tatum_fine,
             pulse_active=pulse_active,
             sigma_pcenter=sigma_pcenter,
-            disp_lag_s=disp_lag_s,
             times_400=times_400,
             hf_roll_density=hf_roll_density,
             hf_retrig_wav=hf_retrig_wav,

@@ -56,7 +56,6 @@ from ensomi_model.rhythm_v2.neural_phi.features import FEAT_DIM_200, FEAT_DIM_20
 from ensomi_model.rhythm_v2.neural_phi.gt_dataset import load_packed_train_gt_bundle, sample_gt_batch_items
 from ensomi_model.rhythm_v2.neural_phi.losses import (
     compute_multitask_loss,
-    pairwise_disperser_delta_loss,
     poisson_window_conservation_loss,
 )
 from ensomi_model.rhythm_v2.neural_phi.synth_dsp import (
@@ -108,7 +107,6 @@ def _make_phi(
         tatum_fine=pa32.copy(),
         pulse_active=act32,
         sigma_pcenter=sig32,
-        disp_lag_s=np.zeros(t200, dtype=np.float32),
         times_400=ts4,
         hf_roll_density=np.zeros(t400, dtype=np.float32),
         hf_retrig_wav=np.zeros(t400, dtype=np.float32),
@@ -346,11 +344,10 @@ def test_both_disp_lag_poisoning_fixes_and_no_unverified_chart_breaks(tmp_path: 
     )
     loaded = load_packed_train_gt_bundle(pack_path)
     by_var = {t.variant: t for t in loaded}
-    assert float(np.max(by_var["clean"].disp_mask)) == 0.0, "Clean GT track poisoned with disp_mask > 0!"
-    assert float(np.mean(by_var["disperser"].disp_mask)) == pytest.approx(1.0)
-    assert float(np.mean(by_var["disperser"].disp_lag_s)) == pytest.approx(0.074, abs=1e-4)
+    assert set(by_var) == {"clean", "disperser"}
+    assert not hasattr(by_var["clean"], "disp_lag_s")
 
-    # 2. chart_dataset: clean chart MUST have disp_mask == 0 AND >=3.5 s gap MUST leave pulse_active_mask == 0!
+    # 2. chart_dataset: >=3.5 s gap MUST leave pulse_active_mask == 0 and emit zero dead disp_lag_s targets!
     rng = np.random.default_rng(12)
     stereo = rng.normal(0.0, 0.08, (TARGET_SR * 10, 2)).astype(np.float32)
     notes = np.array([0.5, 1.0, 1.5, 6.5, 7.0, 7.5], dtype=np.float64)  # 5.0 s unverified gap in [1.5, 6.5]
@@ -358,7 +355,7 @@ def test_both_disp_lag_poisoning_fixes_and_no_unverified_chart_breaks(tmp_path: 
         stereo, TARGET_SR, notes, notes[:2], 10.0, rng, hpss_prob=0.0, disperser_prob=0.0, feat_dtype=np.float32
     )
     assert mode_c == "clean"
-    assert float(np.max(sample_c["disp_mask"])) == 0.0, "Clean osu! chart poisoned with disp_mask > 0!"
+    assert "disp_lag_s" not in sample_c and "disp_mask" not in sample_c
     gap_slice = sample_c["pulse_active_mask"][int(2.2 * 200) : int(5.8 * 200)]
     assert float(np.max(gap_slice)) == 0.0, "Unverified >=3.5 s osu! chart gap labeled as break!"
 
@@ -366,8 +363,7 @@ def test_both_disp_lag_poisoning_fixes_and_no_unverified_chart_breaks(tmp_path: 
         stereo, TARGET_SR, notes, notes[:2], 10.0, rng, hpss_prob=0.0, disperser_prob=1.0, feat_dtype=np.float32
     )
     assert mode_d == "disperser"
-    assert float(np.max(sample_d["disp_mask"])) == 1.0
-    assert float(np.max(sample_d["disp_lag_s"])) >= 0.015
+    assert "disp_lag_s" not in sample_d and "disp_mask" not in sample_d
 
 
 def test_v04_model_conformer_window_regimes_conservation_and_dual_extractor(tmp_path: Path) -> None:
@@ -433,8 +429,6 @@ def test_v04_model_conformer_window_regimes_conservation_and_dual_extractor(tmp_
         "non_musical_break_mask": torch.zeros(1, 400),
         "sigma_pcenter": torch.full((1, 400), 0.035),
         "sigma_mask": torch.ones(1, 400),
-        "disp_lag_s": torch.zeros(1, 400),
-        "disp_mask": torch.zeros(1, 400),
         "hf_roll_density": torch.zeros(1, 800),
         "roll_prob_400": torch.zeros(1, 800),
         "roll_mask": torch.ones(1, 800),
@@ -487,15 +481,8 @@ def test_generic_gt_mask_diagnostics_and_val_probe_callback(tmp_path: Path) -> N
         bar_index_50=np.zeros(t50, dtype=np.int64),
         bar_mask_50=np.ones(t50, dtype=np.float32),
         variant="clean",
-        disp_lag_s=np.zeros(t200, dtype=np.float32),
-        disp_mask=np.zeros(t200, dtype=np.float32),
     )
-    disp_tr = dataclasses.replace(
-        clean_tr,
-        variant="disperser",
-        disp_lag_s=np.full(t200, 0.070, dtype=np.float32),
-        disp_mask=pulse_active.copy(),
-    )
+    disp_tr = dataclasses.replace(clean_tr, variant="disperser")
 
     net = PhiThetaNet(PhiThetaModelConfig()).eval()
     diag = _evaluate_gt_mask_diagnostics(net, [clean_tr, disp_tr], torch.device("cpu"))
@@ -508,8 +495,6 @@ def test_generic_gt_mask_diagnostics_and_val_probe_callback(tmp_path: Path) -> N
         "gt_quiet_act_mean",
         "gt_quiet_pk_mean",
         "gt_sharp_pk_mean",
-        "gt_clean_disp_ms",
-        "gt_disp_mae_ms",
     ):
         assert key in diag and math.isfinite(diag[key]), f"Missing or non-finite generic GT diag {key}"
 
@@ -575,7 +560,6 @@ def test_four_stream_conservation_penalizes_accent_inflation() -> None:
         "tatum_fine_logit": _calibrated_logits(tgt_pa),
         "pulse_active_logit": torch.full((1, t200), 4.0),
         "sigma_pcenter": torch.full((1, t200), 0.012),
-        "disp_lag_s": torch.zeros(1, t200),
         "hf_roll_density_logit": torch.full((1, t400), -6.0),
         "roll_prob_400_logit": torch.full((1, t400), -6.0),
         "bar_novelty_50_logit": torch.full((1, t50), -6.0),
@@ -594,8 +578,6 @@ def test_four_stream_conservation_penalizes_accent_inflation() -> None:
         "non_musical_break_mask": torch.zeros(1, t200),
         "sigma_pcenter": torch.full((1, t200), 0.012),
         "sigma_mask": torch.ones(1, t200),
-        "disp_lag_s": torch.zeros(1, t200),
-        "disp_mask": torch.ones(1, t200),
         "hf_roll_density": torch.zeros(1, t400),
         "roll_prob_400": torch.zeros(1, t400),
         "roll_mask": torch.ones(1, t400),
@@ -717,26 +699,8 @@ def test_phi0_v2_active_drop_stability_and_sigma_pcenter_calibration() -> None:
     assert sig_str_ms >= 18.0 and sig_str_ms > sig_dry_ms + 4.0
 
 
-def test_pairwise_disp_delta_loss_shimmer_regime_and_cross_regime_disperser() -> None:
-    """Guardrail #10: pairwise delta loss breaks real-vs-synth shortcut; shimmer regime & cross-regime Disperser work."""
-    # 1. Real-vs-synth shortcut fixture: pred_clean=85 ms, pred_wet=90 ms, true added delta=75 ms
-    pred_disp = torch.tensor(
-        [[0.085] * 200, [0.090] * 200],
-        dtype=torch.float32,
-        requires_grad=True,
-    )
-    clean_idx = torch.tensor([-1, 0], dtype=torch.int64)
-    delta_tgt = torch.tensor([[0.0] * 200, [0.075] * 200], dtype=torch.float32)
-    pair_mask = torch.tensor([[0.0] * 200, [1.0] * 200], dtype=torch.float32)
-    loss_d, mae_ms = pairwise_disperser_delta_loss(pred_disp, clean_idx, delta_tgt, pair_mask)
-    loss_d.backward()
-    assert float(loss_d.item()) > 0.05
-    assert mae_ms == pytest.approx(70.0, abs=0.5)
-    # Gradient MUST push clean prediction DOWN (>0) and wet prediction UP (<0)!
-    assert float(pred_disp.grad[0].mean().item()) > 0.0
-    assert float(pred_disp.grad[1].mean().item()) < 0.0
-
-    # 2. Paired GT batch sampling pairs (clean, disperser) and clears wet unpaired disp_mask
+def test_unstarved_gt_sampling_shimmer_regime_and_cross_regime_disperser() -> None:
+    """Guardrail #10: GT batch sampling emits full independent chunks without 1/3 twin starvation; shimmer regime works."""
     from ensomi_model.rhythm_v2.neural_phi.gt_dataset import CachedGTTrack
 
     t200, t400, t50 = 1600, 3200, 400
@@ -759,32 +723,15 @@ def test_pairwise_disp_delta_loss_shimmer_regime_and_cross_regime_disperser() ->
         bar_index_50=np.zeros(t50, dtype=np.int64),
         bar_mask_50=np.ones(t50, dtype=np.float32),
         variant="clean",
-        disp_lag_s=np.zeros(t200, dtype=np.float32),
-        disp_mask=np.zeros(t200, dtype=np.float32),
     )
-    disp_tr = dataclasses.replace(
-        base_tr,
-        variant="disperser",
-        disp_lag_s=np.full(t200, 0.072, dtype=np.float32),
-        disp_mask=np.ones(t200, dtype=np.float32),
-    )
-    items, pairs = sample_gt_batch_items([base_tr, disp_tr], 4, 4.0, np.random.default_rng(7), lambda s, _r: s)
-    assert len(items) == 4 and len(pairs) >= 1
-    w_i, c_i, d_arr, m_arr = pairs[0]
-    assert float(np.max(items[w_i]["disp_mask"])) == 0.0  # Unpaired bias cleared!
-    assert float(np.mean(d_arr)) == pytest.approx(0.072, abs=1e-4)
-    assert float(np.mean(m_arr)) == pytest.approx(1.0)
-    assert c_i != w_i
+    disp_tr = dataclasses.replace(base_tr, variant="disperser")
+    items = sample_gt_batch_items([base_tr, disp_tr], 6, 4.0, np.random.default_rng(7), lambda s, _r: s)
+    assert isinstance(items, list) and len(items) == 6
+    assert all("disp_lag_s" not in it and "disp_mask" not in it for it in items)
 
-    # 3. Procedural granular-shimmer ambient break negative regime + cross-regime Disperser on drumless clips
     assert "granular_shimmer_ambient_breaks" in SYNTH_REGIMES
     sh_clip = generate_synthetic_clip(1001, regime="granular_shimmer_ambient_breaks", duration_s=8.0)
     assert np.all(np.isfinite(sh_clip.audio_stereo))
     assert float(np.mean(sh_clip.pulse_active < 0.1)) >= 0.25
     assert sh_clip.non_musical_break_mask is not None and float(np.max(sh_clip.non_musical_break_mask)) == 1.0
-
-    lags = [
-        float(np.max(generate_synthetic_clip(500 + s, regime="drumless_strings_pads", duration_s=4.0).disp_lag_s))
-        for s in range(20)
-    ]
-    assert any(v == 0.0 for v in lags) and any(v >= 0.020 for v in lags), f"Cross-regime Disperser missing: {lags}"
+    assert not hasattr(sh_clip, "disp_lag_s")

@@ -79,8 +79,6 @@ class CachedGTTrack:
     bar_index_50: np.ndarray  # (T50,) int64
     bar_mask_50: np.ndarray  # (T50,) float32
     variant: str = "clean"
-    disp_lag_s: np.ndarray | None = None  # (T200,) float32
-    disp_mask: np.ndarray | None = None  # (T200,) float32
 
 
 def _sha256_file(path: Path) -> str:
@@ -453,7 +451,6 @@ def pack_train_gt_features(
 
         variant_records: list[dict[str, Any]] = []
         for v_name in variants:
-            disp_lag = 0.0
             if v_name == "clean":
                 v_feats = base_feats
             elif v_name == "hpss":
@@ -463,14 +460,14 @@ def pack_train_gt_features(
                 harm_stereo = hpss_harmonic_residual(stereo, sr, rng, soft_reverb=True)
                 v_feats = extract_multirate_features(harm_stereo, sr, include_alignment_caches=False)
             elif v_name == "disperser":
-                disp_stereo, disp_lag = apply_disperser_stereo(stereo, sr, rng, min_lag_ms=25.0, max_lag_ms=105.0)
+                disp_stereo, _ = apply_disperser_stereo(stereo, sr, rng, min_lag_ms=25.0, max_lag_ms=105.0)
                 v_feats = extract_multirate_features(disp_stereo, sr, include_alignment_caches=False)
             else:
                 raise ValueError(f"Unknown GT pack variant: {v_name!r}")
 
             arrays[f"{prefix}_v_{v_name}_f200"] = _quantize_feat_int8(v_feats.feat_200[:, :t200])
             arrays[f"{prefix}_v_{v_name}_f400"] = _quantize_feat_int8(v_feats.feat_400[:, :t400])
-            variant_records.append({"name": v_name, "disp_lag_s": round(float(disp_lag), 6)})
+            variant_records.append({"name": v_name})
 
         manifest_tracks.append(
             {
@@ -514,7 +511,6 @@ def load_packed_train_gt_bundle(pack_path: Path) -> list[CachedGTTrack]:
         base_sigma = z[f"{p}_sigma_pcenter"].astype(np.float32)
         for vrec in rec["variants"]:
             v_name = str(vrec["name"])
-            disp_val = float(vrec.get("disp_lag_s", 0.0))
             f200 = _dequantize_feat_int8(z[f"{p}_v_{v_name}_f200"])
             f400 = _dequantize_feat_int8(z[f"{p}_v_{v_name}_f400"])
             sigma = (
@@ -522,9 +518,6 @@ def load_packed_train_gt_bundle(pack_path: Path) -> list[CachedGTTrack]:
                 if v_name.startswith("hpss")
                 else base_sigma.copy()
             )
-            # Supervise disp_lag_s ONLY on synthetic Disperser augmentations (NEVER zero-poison real clean tracks!)
-            disp_arr = (pulse_active * np.float32(disp_val)).astype(np.float32)
-            disp_m = pulse_active.copy() if v_name == "disperser" else np.zeros_like(pulse_active)
             tracks.append(
                 CachedGTTrack(
                     track_id=tid,
@@ -545,8 +538,6 @@ def load_packed_train_gt_bundle(pack_path: Path) -> list[CachedGTTrack]:
                     bar_index_50=z[f"{p}_bar_index_50"].astype(np.int64),
                     bar_mask_50=z[f"{p}_bar_mask_50"].astype(np.float32),
                     variant=v_name,
-                    disp_lag_s=disp_arr,
-                    disp_mask=disp_m,
                 )
             )
     return tracks
@@ -605,14 +596,6 @@ def slice_gt_chunk(
     s200 = s50 * 4
     s400 = s200 * 2
 
-    stretched = src50_len != t50_len
-    if track.disp_lag_s is not None and track.disp_mask is not None and not stretched:
-        disp_lag = _pad_or_resample_1d(track.disp_lag_s, s200, src200_len, t200_len)
-        disp_mask = _pad_or_resample_1d(track.disp_mask, s200, src200_len, t200_len)
-    else:
-        disp_lag = np.zeros(t200_len, dtype=np.float32)
-        disp_mask = np.zeros(t200_len, dtype=np.float32)
-
     roll_mask = (
         np.ones(t400_len, dtype=np.float32)
         if abs(scale - 1.0) <= 0.08
@@ -634,8 +617,6 @@ def slice_gt_chunk(
         "non_musical_break_mask": (pulse_act_chunk < 0.1).astype(np.float32),
         "sigma_pcenter": _pad_or_resample_1d(track.sigma_pcenter, s200, src200_len, t200_len, fill=0.015),
         "sigma_mask": np.ones(t200_len, dtype=np.float32),
-        "disp_lag_s": disp_lag,
-        "disp_mask": disp_mask,
         "hf_roll_density": _pad_or_resample_1d(track.hf_roll_density, s400, src400_len, t400_len),
         "roll_prob_400": _pad_or_resample_1d(track.roll_prob_400, s400, src400_len, t400_len),
         "roll_mask": roll_mask,
@@ -692,39 +673,18 @@ def sample_gt_batch_items(
     chunk_s: float,
     rng: np.random.Generator,
     augment_fn: Any,
-) -> tuple[list[dict[str, np.ndarray]], list[tuple[int, int, np.ndarray, np.ndarray]]]:
-    """Sample `n_gt` GT chunks, pairing Disperser variants with their exact matched clean twins for delta loss."""
+) -> list[dict[str, np.ndarray]]:
+    """Sample `n_gt` independent GT chunks uniformly across tracks and variants."""
     items: list[dict[str, np.ndarray]] = []
-    pairs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
     if n_gt <= 0 or not gt_tracks:
-        return items, pairs
+        return items
 
     t50_len = int(round(chunk_s * FPS_50))
-    clean_by_id = {t.track_id: t for t in gt_tracks if t.variant == "clean"}
-    non_disp = [t for t in gt_tracks if t.variant != "disperser"]
-
-    while len(items) < n_gt:
-        rem = n_gt - len(items)
-        pool = gt_tracks if rem >= 2 else (non_disp if non_disp else gt_tracks)
-        tr = pool[int(rng.integers(0, len(pool)))]
-        if tr.variant == "disperser" and rem >= 2 and tr.track_id in clean_by_id:
-            s50 = sample_gt_chunk_start_50(tr, t50_len, rng)
-            clean_raw = slice_gt_chunk(clean_by_id[tr.track_id], s50, chunk_s=chunk_s, tempo_scale=1.0)
-            wet_raw = slice_gt_chunk(tr, s50, chunk_s=chunk_s, tempo_scale=1.0)
-            delta_s = wet_raw["disp_lag_s"].copy()
-            pair_mask = wet_raw["disp_mask"].copy()
-            # Supervise paired real Disperser strictly via delta loss (zero unpaired real-domain positive bias)
-            wet_raw["disp_mask"] = np.zeros_like(wet_raw["disp_mask"])
-            aug_seed = int(rng.integers(0, 2**31 - 1))
-            idx_c = len(items)
-            items.append(augment_fn(clean_raw, np.random.default_rng(aug_seed)))
-            items.append(augment_fn(wet_raw, np.random.default_rng(aug_seed)))
-            pairs.append((idx_c + 1, idx_c, delta_s, pair_mask))
-            continue
-
+    for _ in range(n_gt):
+        tr = gt_tracks[int(rng.integers(0, len(gt_tracks)))]
         tempo_scale = float(rng.uniform(0.72, 1.28)) if (tr.variant != "disperser" and rng.random() < 0.50) else 1.0
         src50_len = max(40, int(round(t50_len / tempo_scale)))
         s50 = sample_gt_chunk_start_50(tr, src50_len, rng)
         raw = slice_gt_chunk(tr, s50, chunk_s=chunk_s, tempo_scale=tempo_scale)
         items.append(augment_fn(raw, rng))
-    return items, pairs
+    return items

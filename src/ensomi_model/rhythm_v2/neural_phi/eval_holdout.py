@@ -492,10 +492,12 @@ def _eval_one_synth_clip(
     acc: dict[str, list[float]],
 ) -> None:
     n1_roll_stream = 0.5 * (phi.hf_roll_density / np.float32(_G_ROLL_HZ) + phi.hf_retrig_wav)
-    if regime == "disperser_electronic" and float(np.max(clip.disp_lag_s)) > 0.01:
-        act = clip.pulse_active > 0.5
-        err = float(np.mean(np.abs(phi.disp_lag_s[: len(act)][act] - clip.disp_lag_s[act]))) * 1000.0
-        acc["disp_errs_ms"].append(err)
+    if regime == "disperser_electronic":
+        acc["disperser_n1_pr"].append(average_precision_np(clip.pulse_attack, phi.pulse_attack[: len(clip.pulse_attack)]))
+        if base is not None:
+            acc["disperser_p0_pr"].append(
+                average_precision_np(clip.pulse_attack[: len(base["phi0_pulse"])], base["phi0_pulse"][: len(clip.pulse_attack)])
+            )
     elif regime in ("drumless_strings_pads", "drumless_flute_guitar"):
         acc["drumless_n1_pr"].append(average_precision_np(clip.pulse_attack, phi.pulse_attack[: len(clip.pulse_attack)]))
         if base is not None:
@@ -544,10 +546,6 @@ def _eval_one_synth_clip(
             )
     elif regime == "pure_lowband_pitch_glides":
         acc["low_glide_n1_pr"].append(average_precision_np(clip.tatum_fine, phi.tatum_fine[: len(clip.tatum_fine)]))
-        if float(np.max(clip.disp_lag_s)) > 0.01:
-            act = clip.pulse_active > 0.5
-            err = float(np.mean(np.abs(phi.disp_lag_s[: len(act)][act] - clip.disp_lag_s[act]))) * 1000.0
-            acc["disp_errs_ms"].append(err)
         if base is not None:
             acc["low_glide_p0_pr"].append(
                 average_precision_np(clip.tatum_fine[: len(base["phi0_tatum"])], base["phi0_tatum"][: len(clip.tatum_fine)])
@@ -569,7 +567,8 @@ def evaluate_unseen_synthetic_suite(
 ) -> dict[str, Any]:
     """Evaluate unseen synthetic Disperser, drumless, fast-roll, speech-break, and orchestral/foley clips."""
     acc: dict[str, list[float]] = {
-        "disp_errs_ms": [],
+        "disperser_n1_pr": [],
+        "disperser_p0_pr": [],
         "drumless_n1_pr": [],
         "drumless_p0_pr": [],
         "roll_n1_pr": [],
@@ -599,7 +598,8 @@ def evaluate_unseen_synthetic_suite(
             _eval_one_synth_clip(regime, clip, phi, base, acc)
 
     return {
-        "disperser_lag_mae_ms_n1": round(float(np.mean(acc["disp_errs_ms"])), 2) if acc["disp_errs_ms"] else None,
+        "disperser_beat_pr_auc_n1": round(float(np.nanmean(acc["disperser_n1_pr"])), 4) if acc["disperser_n1_pr"] else None,
+        "disperser_beat_pr_auc_phi0": round(float(np.nanmean(acc["disperser_p0_pr"])), 4) if acc["disperser_p0_pr"] else None,
         "drumless_beat_pr_auc_n1": round(float(np.nanmean(acc["drumless_n1_pr"])), 4) if acc["drumless_n1_pr"] else None,
         "drumless_beat_pr_auc_phi0": round(float(np.nanmean(acc["drumless_p0_pr"])), 4) if acc["drumless_p0_pr"] else None,
         "fast_roll_pr_auc_n1": round(float(np.nanmean(acc["roll_n1_pr"])), 4) if acc["roll_n1_pr"] else None,

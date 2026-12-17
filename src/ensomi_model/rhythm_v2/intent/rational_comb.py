@@ -10,7 +10,7 @@ tatum denominators `D in {1, 2, 3, 4}`, and meters `m in {2..7}` by combining:
    multi-tempo tap sets never collapse onto a single stationary sub-harmonic).
 2. Multi-bar self-similarity (`T_bar = m * P`) from `PhiEvidence.sim_embed_50` with
    `2 T_bar -> T_bar` hypermeter unfolding and `P == T_bar` self-alias rejection.
-3. Uncensored 200 Hz onset autocorrelation and phase concentration from `PhiEvidence`.
+3. Uncensored 200 Hz time-domain onset autocorrelation and phase concentration from `PhiEvidence`.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import math
 from typing import Sequence
+import weakref
 
 import numpy as np
 
@@ -25,57 +26,18 @@ from ..contracts import ClockHypothesis, PhiEvidence, SolverV2Config
 
 _SIMPLE_SYNCOPATION_RATIOS: tuple[float, ...] = (0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0, 3.0)
 
-
-@dataclass(frozen=True)
-class RationalCombConfig:
-    """Calibrated Bayesian Occam, multi-bar SSM, and tap-clustering hyperparameters."""
-
-    # Multi-bar 50 Hz SSM lag model
-    min_bar_s: float = 0.70
-    max_bar_s: float = 5.40
-    bar_1x_weight: float = 0.65
-    bar_2x_weight: float = 0.35
-    hyper_min_half_s: float = 1.30
-    hyper_ratio: float = 0.45
-    hyper_weight: float = 0.50
-    self_min_period_s: float = 0.68
-    self_floor: float = 0.04
-    self_weight: float = 0.45
-    subbar_cutoff_s: float = 1.25
-    subbar_ratio: float = 1.25
-    subbar_weight: float = 0.45
-    duple_meter_prior: float = 0.014
-    triple_meter_prior: float = 0.006
-
-    # Unified sub-harmonic onset ACF anti-aliasing & audio evidence weights
-    subharm_min_period_s: float = 0.48
-    subharm_ac_floor: float = 0.125
-    subharm_ac_ratio: float = 0.52
-    subharm_ac_offset: float = 0.09
-    subharm_ref_period_s: float = 0.65
-    subharm_max_mult: float = 1.80
-    subharm_weight: float = 9.0
-    bar_ssm_weight: float = 38.0
-    onset_ac_weight: float = 6.0
-    tatum_ac_weight: float = 2.5
-    phase_comb_weight: float = 1.5
-    cold_audio_scale: float = 0.14
-    cold_max_period_s: float = 1.40
-
-    # Tap clustering & rational-tatum Occam likelihood
-    min_tatum_s: float = 0.080
-    cv_cluster_threshold: float = 0.15
-    stationary_p80_max_s: float = 0.026
-    simple_ratio_tol: float = 0.11
-    max_cluster_gap_s: float = 3.20
-    max_ratio_drift: float = 0.18
-    denom_log_prior: float = 0.50
-    macro_beat_bonus: float = 0.28
-    first_tap_macro_bonus: float = 0.32
-    unbeat_radius_s: float = 0.035
-    unbeat_sigma_s: float = 0.018
-    unbeat_penalty_weight: float = 4.0
-    dedup_rel_tol: float = 0.025
+_MIN_BAR_S, _MAX_BAR_S, _BAR_1X_WEIGHT, _BAR_2X_WEIGHT = 0.70, 5.40, 0.65, 0.35
+_HYPER_MIN_HALF_S, _HYPER_RATIO, _HYPER_WEIGHT = 1.30, 0.45, 0.50
+_SELF_MIN_PERIOD_S, _SELF_FLOOR, _SELF_WEIGHT, _PAD_200_S = 0.68, 0.04, 0.45, 0.05
+_SUBBAR_CUTOFF_S, _SUBBAR_RATIO, _SUBBAR_WEIGHT = 1.25, 1.25, 0.45
+_DUPLE_METER_PRIOR, _TRIPLE_METER_PRIOR = 0.014, 0.006
+_SUBHARM_MIN_PERIOD_S, _SUBHARM_AC_FLOOR, _SUBHARM_AC_RATIO, _SUBHARM_AC_OFFSET = 0.48, 0.125, 0.52, 0.09
+_SUBHARM_REF_PERIOD_S, _SUBHARM_MAX_MULT, _SUBHARM_WEIGHT = 0.65, 1.80, 9.0
+_BAR_SSM_WEIGHT, _ONSET_AC_WEIGHT, _TATUM_AC_WEIGHT, _PHASE_COMB_WEIGHT = 38.0, 6.0, 2.5, 1.5
+_COLD_AUDIO_SCALE, _COLD_MAX_PERIOD_S, _MIN_TATUM_S, _CV_CLUSTER_THRESHOLD = 0.14, 1.40, 0.080, 0.15
+_STATIONARY_P80_MAX_S, _SIMPLE_RATIO_TOL, _MAX_CLUSTER_GAP_S, _MAX_RATIO_DRIFT = 0.026, 0.11, 3.20, 0.18
+_DENOM_LOG_PRIOR, _MACRO_BEAT_BONUS, _FIRST_TAP_MACRO_BONUS = 0.50, 0.28, 0.32
+_UNBEAT_RADIUS_S, _UNBEAT_SIGMA_S, _UNBEAT_PENALTY_WEIGHT, _DEDUP_REL_TOL = 0.035, 0.018, 4.0, 0.025
 
 
 def _sliding_median_1d(arr: np.ndarray, size: int) -> np.ndarray:
@@ -116,11 +78,24 @@ class AcousticCombContext:
     ssm_contrast: np.ndarray
 
 
+_COMB_CTX_CACHE: dict[tuple[int, ...], tuple[weakref.ReferenceType[PhiEvidence], tuple[float, float, float], AcousticCombContext]] = {}
+
+
 def build_acoustic_comb_context(
     phi: PhiEvidence,
     scope_us: tuple[int, int],
 ) -> AcousticCombContext:
-    """Build baseline-subtracted 50 Hz bar-SSM curve and 200 Hz onset comb in `scope_us`."""
+    """Build baseline-subtracted 50 Hz bar-SSM curve and 200 Hz onset comb in `scope_us` (zero downstream FFTs)."""
+    pa = phi.pulse_attack
+    fp = (
+        float(pa[0]) if pa.size else 0.0,
+        float(pa[pa.size // 2]) if pa.size else 0.0,
+        float(phi.pulse_active[phi.pulse_active.size // 2]) if phi.pulse_active.size else 0.0,
+    )
+    key = (id(phi), id(phi.times_200), id(pa), id(phi.sim_embed_50), int(phi.times_200.shape[0]), int(scope_us[0]), int(scope_us[1]))
+    hit = _COMB_CTX_CACHE.get(key)
+    if hit is not None and hit[0]() is phi and hit[1] == fp:
+        return hit[2]
     lo_s = scope_us[0] * 1e-6
     hi_s = scope_us[1] * 1e-6
 
@@ -144,20 +119,20 @@ def build_acoustic_comb_context(
         z_c = z50 - np.mean(z50, axis=0, keepdims=True)
         z_c = z_c / (np.linalg.norm(z_c, axis=1, keepdims=True) + 1e-8)
         n50 = z_c.shape[0]
-        n_fft = 1 << (2 * n50 - 1).bit_length()
-        fz = np.fft.rfft(z_c, n=n_fft, axis=0)
-        ssm_raw = np.fft.irfft(np.sum(fz * np.conj(fz), axis=1), n=n_fft)[:n50] / np.arange(n50, 0, -1, dtype=np.float64)
         max_lag = min(n50 - 8, int(round(5.8 * fps_50)))
         ssm_lags = np.arange(1, max(2, max_lag + 1), dtype=np.float64) / fps_50
-        vals = ssm_raw[1 : ssm_lags.shape[0] + 1]
+        k_lags = int(ssm_lags.shape[0])
+        zp = np.vstack([z_c, np.zeros((k_lags, z_c.shape[1]), dtype=np.float64)])
+        sw_z = np.lib.stride_tricks.sliding_window_view(zp, k_lags, axis=0)[1 : n50 + 1]
+        vals = np.einsum("td,tdl->l", z_c, sw_z) / np.arange(n50 - 1, n50 - 1 - k_lags, -1, dtype=np.float64)
         ssm_contrast = vals - _sliding_median_1d(vals, 25)
     else:
         ssm_lags = np.array([0.02, 0.04], dtype=np.float64)
         ssm_contrast = np.zeros(2, dtype=np.float64)
 
-    m200 = (phi.times_200 >= act_lo_s - 0.05) & (phi.times_200 <= act_hi_s + 0.05)
+    m200 = (phi.times_200 >= act_lo_s - _PAD_200_S) & (phi.times_200 <= act_hi_s + _PAD_200_S)
     if int(np.sum(m200)) < 24:
-        m200 = (phi.times_200 >= lo_s - 0.05) & (phi.times_200 <= hi_s + 0.05)
+        m200 = (phi.times_200 >= lo_s - _PAD_200_S) & (phi.times_200 <= hi_s + _PAD_200_S)
     t200 = phi.times_200[m200]
     fps_200 = (1.0 / float(t200[1] - t200[0])) if t200.shape[0] >= 2 else 200.0
     ons = (
@@ -172,15 +147,14 @@ def build_acoustic_comb_context(
     if ons.shape[0] >= 24:
         oc = ons - float(np.mean(ons))
         nc = oc.shape[0]
-        n_fo = 1 << (2 * nc - 1).bit_length()
-        fo = np.fft.rfft(oc, n=n_fo)
-        ac = np.fft.irfft(fo * np.conj(fo), n=n_fo)[:nc]
-        ov = np.arange(nc, 0, -1, dtype=np.float64) / float(nc)
+        max_ac = min(nc, int(round(6.0 * fps_200)) + 16)
+        ac = np.correlate(np.pad(oc, (0, max_ac - 1)), oc, mode="valid")[:max_ac]
+        ov = np.arange(nc, nc - max_ac, -1, dtype=np.float64) / float(nc)
         ons_ac = (ac / (ac[0] + 1e-8)) / np.maximum(ov, 0.25)
     else:
         ons_ac = np.zeros(8, dtype=np.float64)
 
-    return AcousticCombContext(
+    ctx = AcousticCombContext(
         lo_s=act_lo_s,
         hi_s=act_hi_s,
         fps_200=fps_200,
@@ -192,13 +166,19 @@ def build_acoustic_comb_context(
         ssm_lags_s=ssm_lags,
         ssm_contrast=ssm_contrast,
     )
+    if len(_COMB_CTX_CACHE) >= 12:
+        _COMB_CTX_CACHE.pop(next(iter(_COMB_CTX_CACHE)))
+    _COMB_CTX_CACHE[key] = (weakref.ref(phi), fp, ctx)
+    return ctx
 
 
 def query_ssm_lag(ctx: AcousticCombContext, lag_s: float) -> float:
-    if ctx.ssm_contrast.size == 0 or lag_s < float(ctx.ssm_lags_s[0]) or lag_s > float(ctx.ssm_lags_s[-1]):
+    n_c = ctx.ssm_contrast.shape[0]
+    if n_c == 0 or lag_s < float(ctx.ssm_lags_s[0]) or lag_s > float(ctx.ssm_lags_s[-1]):
         return 0.0
-    idx = int(np.argmin(np.abs(ctx.ssm_lags_s - lag_s)))
-    return float(np.max(ctx.ssm_contrast[max(0, idx - 1) : min(ctx.ssm_contrast.shape[0], idx + 2)]))
+    step = float(ctx.ssm_lags_s[1] - ctx.ssm_lags_s[0]) if n_c >= 2 else float(ctx.ssm_lags_s[0])
+    idx = max(0, min(n_c - 1, int(round((lag_s - float(ctx.ssm_lags_s[0])) / max(step, 1e-6)))))
+    return float(np.max(ctx.ssm_contrast[max(0, idx - 1) : min(n_c, idx + 2)]))
 
 
 def query_onset_ac_lag(ctx: AcousticCombContext, lag_s: float) -> float:
@@ -243,11 +223,20 @@ def query_onset_phase_comb(
     return best_sc, best_anchor
 
 
+def infer_meter_numerator(
+    ctx: AcousticCombContext,
+    period_s: float,
+    supported_meters: tuple[int, ...] = (2, 3, 4, 5, 6, 7),
+) -> int:
+    """Select the highest-contrast multi-bar SSM meter numerator for `period_s`."""
+    best_m, _ = _best_meter_bar_ssm(ctx, period_s, supported_meters)
+    return best_m
+
+
 def _best_meter_bar_ssm(
     ctx: AcousticCombContext,
     period_s: float,
     supported_meters: tuple[int, ...],
-    params: RationalCombConfig,
 ) -> tuple[int, float]:
     best_m = 4 if 4 in supported_meters else supported_meters[0]
     best_dom = -1e9
@@ -255,21 +244,21 @@ def _best_meter_bar_ssm(
 
     for m in supported_meters:
         t_bar = float(m) * period_s
-        if t_bar < params.min_bar_s or t_bar > params.max_bar_s:
+        if t_bar < _MIN_BAR_S or t_bar > _MAX_BAR_S:
             continue
         s1 = query_ssm_lag(ctx, t_bar)
         s2 = query_ssm_lag(ctx, 2.0 * t_bar) if (2.0 * t_bar <= max_lag_s) else s1
-        s_half = query_ssm_lag(ctx, 0.5 * t_bar) if (0.5 * t_bar >= params.hyper_min_half_s) else 0.0
-        hyper_pen = params.hyper_weight * s_half if (s_half >= params.hyper_ratio * max(s1, 0.02)) else 0.0
-        s_self = query_ssm_lag(ctx, period_s) if period_s >= params.self_min_period_s else 0.0
-        self_pen = params.self_weight * max(0.0, s_self - params.self_floor)
+        s_half = query_ssm_lag(ctx, 0.5 * t_bar) if (0.5 * t_bar >= _HYPER_MIN_HALF_S) else 0.0
+        hyper_pen = _HYPER_WEIGHT * s_half if (s_half >= _HYPER_RATIO * max(s1, 0.02)) else 0.0
+        s_self = query_ssm_lag(ctx, period_s) if period_s >= _SELF_MIN_PERIOD_S else 0.0
+        self_pen = _SELF_WEIGHT * max(0.0, s_self - _SELF_FLOOR)
         sub_bar_pen = (
-            params.subbar_weight * (s2 - s1)
-            if (t_bar < params.subbar_cutoff_s and s2 > params.subbar_ratio * max(s1, 0.01))
+            _SUBBAR_WEIGHT * (s2 - s1)
+            if (t_bar < _SUBBAR_CUTOFF_S and s2 > _SUBBAR_RATIO * max(s1, 0.01))
             else 0.0
         )
-        tie = params.duple_meter_prior if m == 4 else (params.triple_meter_prior if m == 3 else 0.0)
-        dom = params.bar_1x_weight * s1 + params.bar_2x_weight * s2 - hyper_pen - self_pen - sub_bar_pen + tie
+        tie = _DUPLE_METER_PRIOR if m == 4 else (_TRIPLE_METER_PRIOR if m == 3 else 0.0)
+        dom = _BAR_1X_WEIGHT * s1 + _BAR_2X_WEIGHT * s2 - hyper_pen - self_pen - sub_bar_pen + tie
         if dom > best_dom:
             best_dom = dom
             best_m = int(m)
@@ -282,10 +271,9 @@ def _compute_subharmonic_penalty(
     period_s: float,
     ac_p: float,
     min_sub_period_s: float,
-    params: RationalCombConfig,
 ) -> float:
     """Unified sub-harmonic onset ACF anti-aliasing penalty shared by Cold and HITL clock inference."""
-    if period_s < params.subharm_min_period_s:
+    if period_s < _SUBHARM_MIN_PERIOD_S:
         return 0.0
     sub_acs = [
         query_onset_ac_lag(ctx, period_s / float(k))
@@ -295,19 +283,19 @@ def _compute_subharmonic_penalty(
     if not sub_acs:
         return 0.0
     best_sub = max(sub_acs)
-    if best_sub > params.subharm_ac_floor and best_sub >= params.subharm_ac_ratio * max(ac_p, 0.05):
-        scale = min(params.subharm_max_mult, period_s / params.subharm_ref_period_s)
-        return -params.subharm_weight * (best_sub - params.subharm_ac_offset) * scale
+    if best_sub > _SUBHARM_AC_FLOOR and best_sub >= _SUBHARM_AC_RATIO * max(ac_p, _PAD_200_S):
+        scale = min(_SUBHARM_MAX_MULT, period_s / _SUBHARM_REF_PERIOD_S)
+        return -_SUBHARM_WEIGHT * (best_sub - _SUBHARM_AC_OFFSET) * scale
     return 0.0
 
 
-def _cluster_taps_by_local_tempo(taps_s: np.ndarray, params: RationalCombConfig) -> list[np.ndarray]:
-    """Partition taps into locally consistent clusters when tap-IOI CV > `params.cv_cluster_threshold`."""
+def _cluster_taps_by_local_tempo(taps_s: np.ndarray) -> list[np.ndarray]:
+    """Partition taps into locally consistent clusters when tap-IOI CV > `_CV_CLUSTER_THRESHOLD`."""
     if taps_s.shape[0] < 4:
         return [taps_s]
     iois = np.diff(taps_s)
     cv = float(np.std(iois)) / max(float(np.median(iois)), 1e-4)
-    if cv <= params.cv_cluster_threshold:
+    if cv <= _CV_CLUSTER_THRESHOLD:
         return [taps_s]
 
     clusters: list[list[float]] = [[float(taps_s[0]), float(taps_s[1])]]
@@ -315,8 +303,8 @@ def _cluster_taps_by_local_tempo(taps_s: np.ndarray, params: RationalCombConfig)
         dt_prev = float(taps_s[idx - 1] - taps_s[idx - 2])
         dt_cur = float(taps_s[idx] - taps_s[idx - 1])
         ratio_drift = abs(dt_cur / max(dt_prev, 1e-4) - 1.0)
-        near_simple = any(abs(dt_cur / max(dt_prev, 1e-4) - r) <= params.simple_ratio_tol for r in _SIMPLE_SYNCOPATION_RATIOS)
-        if dt_cur > params.max_cluster_gap_s or (ratio_drift > params.max_ratio_drift and not near_simple):
+        near_simple = any(abs(dt_cur / max(dt_prev, 1e-4) - r) <= _SIMPLE_RATIO_TOL for r in _SIMPLE_SYNCOPATION_RATIOS)
+        if dt_cur > _MAX_CLUSTER_GAP_S or (ratio_drift > _MAX_RATIO_DRIFT and not near_simple):
             clusters.append([float(taps_s[idx])])
         else:
             clusters[-1].append(float(taps_s[idx]))
@@ -327,13 +315,13 @@ def _cluster_taps_by_local_tempo(taps_s: np.ndarray, params: RationalCombConfig)
     return valid_clusters
 
 
-def _best_stationary_residual_s(taps_s: np.ndarray, config: SolverV2Config, params: RationalCombConfig) -> float:
+def _best_stationary_residual_s(taps_s: np.ndarray, config: SolverV2Config) -> float:
     """Return minimum p80 wrapped tatum residual (seconds) achievable by any stationary `(P, D)`."""
     p_grid = np.geomspace(float(config.min_period_us) * 1e-6, float(config.max_period_us) * 1e-6, 280)
     best_p80 = 1.0
     for d_int in config.tatum_denominators:
         deltas = p_grid / float(d_int)
-        deltas = deltas[deltas >= params.min_tatum_s]
+        deltas = deltas[deltas >= _MIN_TATUM_S]
         if deltas.size == 0:
             continue
         ang = (2.0 * math.pi / deltas[:, None]) * taps_s[None, :]
@@ -365,7 +353,6 @@ def _score_single_tap_cluster(
     unbeats_s: np.ndarray,
     ctx: AcousticCombContext,
     config: SolverV2Config,
-    params: RationalCombConfig,
     *,
     sigma_tap_s: float,
     eps_out: float,
@@ -384,21 +371,21 @@ def _score_single_tap_cluster(
 
     for idx_g in range(n_p):
         p_s = float(p_grid[idx_g])
-        bm, bssm = _best_meter_bar_ssm(ctx, p_s, config.supported_meters, params)
+        bm, bssm = _best_meter_bar_ssm(ctx, p_s, config.supported_meters)
         best_m_arr[idx_g] = bm
         bar_ssm_arr[idx_g] = bssm
         acp = query_onset_ac_lag(ctx, p_s)
         ac_p_arr[idx_g] = acp
-        sub_pen_arr[idx_g] = _compute_subharmonic_penalty(ctx, p_s, acp, min_p_s, params)
+        sub_pen_arr[idx_g] = _compute_subharmonic_penalty(ctx, p_s, acp, min_p_s)
 
-    audio_base_vec = params.bar_ssm_weight * bar_ssm_arr + params.onset_ac_weight * ac_p_arr + sub_pen_arr
+    audio_base_vec = _BAR_SSM_WEIGHT * bar_ssm_arr + _ONSET_AC_WEIGHT * ac_p_arr + sub_pen_arr
     sqrt2pi_sig = math.sqrt(2.0 * math.pi) * sigma_tap_s
     inv_2sig2 = 1.0 / (2.0 * sigma_tap_s * sigma_tap_s)
     out: list[ClockHypothesis] = []
 
     for d_int in config.tatum_denominators:
         d_f = float(d_int)
-        valid_idxs = np.where((p_grid / d_f) >= params.min_tatum_s)[0]
+        valid_idxs = np.where((p_grid / d_f) >= _MIN_TATUM_S)[0]
         if valid_idxs.size == 0:
             continue
         p_sub = p_grid[valid_idxs]
@@ -407,7 +394,7 @@ def _score_single_tap_cluster(
         psi_vec = (np.arctan2(np.mean(np.sin(ang), axis=1), np.mean(np.cos(ang), axis=1)) * deltas / (2.0 * math.pi)) % deltas
         res_mat = ((taps_s[None, :] - psi_vec[:, None] + 0.5 * deltas[:, None]) % deltas[:, None]) - 0.5 * deltas[:, None]
         lik_mat = (1.0 - eps_out) * (deltas[:, None] / sqrt2pi_sig) * np.exp(-(res_mat * res_mat) * inv_2sig2) + eps_out
-        llr_vec = np.sum(np.log(lik_mat), axis=1) - params.denom_log_prior * math.log(d_f)
+        llr_vec = np.sum(np.log(lik_mat), axis=1) - _DENOM_LOG_PRIOR * math.log(d_f)
 
         top_local = np.argsort(-(llr_vec + audio_base_vec[valid_idxs]))[:32]
         for loc_i in top_local:
@@ -427,9 +414,9 @@ def _score_single_tap_cluster(
                 ub_pen = 0.0
                 for u_s in unbeats_s:
                     du = abs(((float(u_s) - phi_k + 0.5 * p_s) % p_s) - 0.5 * p_s)
-                    if du <= params.unbeat_radius_s:
-                        ub_pen -= params.unbeat_penalty_weight * math.exp(-0.5 * ((du / params.unbeat_sigma_s) ** 2))
-                bonus = params.macro_beat_bonus * float(n_on_beat) + params.first_tap_macro_bonus * first_on + ub_pen
+                    if du <= _UNBEAT_RADIUS_S:
+                        ub_pen -= _UNBEAT_PENALTY_WEIGHT * math.exp(-0.5 * ((du / _UNBEAT_SIGMA_S) ** 2))
+                bonus = _MACRO_BEAT_BONUS * float(n_on_beat) + _FIRST_TAP_MACRO_BONUS * first_on + ub_pen
                 if bonus > best_bonus:
                     best_bonus = bonus
                     best_k = k
@@ -441,8 +428,8 @@ def _score_single_tap_cluster(
             joint = (
                 comb_ll
                 + float(audio_base_vec[g_i])
-                + params.tatum_ac_weight * ac_tat
-                + params.phase_comb_weight * max(0.0, ph_comb)
+                + _TATUM_AC_WEIGHT * ac_tat
+                + _PHASE_COMB_WEIGHT * max(0.0, ph_comb)
             )
 
             period_us = int(round(p_s * 1_000_000.0))
@@ -471,32 +458,30 @@ def discover_bidirectional_clocks(
     config: SolverV2Config | None = None,
     *,
     top_k: int = 8,
-    comb_params: RationalCombConfig | None = None,
 ) -> tuple[ClockHypothesis, ...]:
     """Cold zero-hint bidirectional `(T_bar, T_tatum) <-> L1` clock & meter inference (< 15 ms)."""
     cfg = config or SolverV2Config()
-    params = comb_params or RationalCombConfig()
     ctx = build_acoustic_comb_context(phi, scope_us)
     p_min_s = float(cfg.min_period_us) * 1e-6
-    p_max_s = min(params.cold_max_period_s, float(cfg.max_period_us) * 1e-6)
-    p_grid = np.geomspace(p_min_s, p_max_s, 260)
+    p_max_s = min(_COLD_MAX_PERIOD_S, float(cfg.max_period_us) * 1e-6)
+    p_grid = np.geomspace(p_min_s, p_max_s, 160)
 
     pre_cands: list[tuple[float, float, int, float]] = []
     for p_s in p_grid:
         p_f = float(p_s)
         ac_p = query_onset_ac_lag(ctx, p_f)
-        tat_vals = [query_onset_ac_lag(ctx, p_f / float(d)) for d in (2, 3, 4) if p_f / float(d) >= params.min_tatum_s]
+        tat_vals = [query_onset_ac_lag(ctx, p_f / float(d)) for d in (2, 3, 4) if p_f / float(d) >= _MIN_TATUM_S]
         ac_tat = max(tat_vals) if tat_vals else 0.0
-        sub_pen = _compute_subharmonic_penalty(ctx, p_f, ac_p, p_min_s, params)
-        best_m, bar_dom = _best_meter_bar_ssm(ctx, p_f, cfg.supported_meters, params)
-        audio_raw = params.bar_ssm_weight * bar_dom + params.onset_ac_weight * ac_p + params.tatum_ac_weight * ac_tat + sub_pen
-        pre_cands.append((params.cold_audio_scale * audio_raw, p_f, best_m, bar_dom))
+        sub_pen = _compute_subharmonic_penalty(ctx, p_f, ac_p, p_min_s)
+        best_m, bar_dom = _best_meter_bar_ssm(ctx, p_f, cfg.supported_meters)
+        audio_raw = _BAR_SSM_WEIGHT * bar_dom + _ONSET_AC_WEIGHT * ac_p + _TATUM_AC_WEIGHT * ac_tat + sub_pen
+        pre_cands.append((_COLD_AUDIO_SCALE * audio_raw, p_f, best_m, bar_dom))
 
     pre_cands.sort(key=lambda x: -x[0])
     cands: list[ClockHypothesis] = []
     for pre_sc, p_s, best_m, bar_dom in pre_cands[:36]:
         ph_comb, anchor_s = query_onset_phase_comb(ctx, p_s, None)
-        score = pre_sc + params.cold_audio_scale * params.phase_comb_weight * max(0.0, ph_comb)
+        score = pre_sc + _COLD_AUDIO_SCALE * _PHASE_COMB_WEIGHT * max(0.0, ph_comb)
         cands.append(
             ClockHypothesis(
                 period_us=int(round(p_s * 1_000_000.0)),
@@ -511,7 +496,7 @@ def discover_bidirectional_clocks(
                 source="bidirectional_ssm",
             )
         )
-    return _deduplicate_clock_hypotheses(cands, max_keep=top_k, rel_tol=params.dedup_rel_tol)
+    return _deduplicate_clock_hypotheses(cands, max_keep=top_k, rel_tol=_DEDUP_REL_TOL)
 
 
 @dataclass(frozen=True)
@@ -519,7 +504,6 @@ class RationalTatumComb:
     """Bayesian rational-tatum wrapped-phase comb + multi-bar SSM seed generator."""
 
     config: SolverV2Config = field(default_factory=SolverV2Config)
-    comb_params: RationalCombConfig = field(default_factory=RationalCombConfig)
     sigma_tap_s: float = 0.016
     outlier_eps: float = 0.02
 
@@ -537,15 +521,14 @@ class RationalTatumComb:
             int(round(phi.start_s * 1_000_000.0)),
             int(round((phi.start_s + phi.duration_s) * 1_000_000.0)),
         )
-        params = self.comb_params
         valid_hits = sorted({int(t) for t in hits_us if eff_scope[0] - 500_000 <= int(t) <= eff_scope[1] + 500_000})
         if not valid_hits:
-            return discover_bidirectional_clocks(phi, eff_scope, self.config, top_k=top_k, comb_params=params)
+            return discover_bidirectional_clocks(phi, eff_scope, self.config, top_k=top_k)
 
         unbeats_s = np.asarray(sorted({int(u) * 1e-6 for u in unbeats_us}), dtype=np.float64)
         if len(valid_hits) == 1:
             tap_s = float(valid_hits[0]) * 1e-6
-            cold = discover_bidirectional_clocks(phi, eff_scope, self.config, top_k=top_k, comb_params=params)
+            cold = discover_bidirectional_clocks(phi, eff_scope, self.config, top_k=top_k)
             return tuple(
                 ClockHypothesis(
                     period_us=c.period_us,
@@ -563,14 +546,14 @@ class RationalTatumComb:
             )
 
         taps_s = np.asarray([float(t) * 1e-6 for t in valid_hits], dtype=np.float64)
-        needs_cluster = taps_s.shape[0] >= 4 and _best_stationary_residual_s(taps_s, self.config, params) > params.stationary_p80_max_s
-        clusters = _cluster_taps_by_local_tempo(taps_s, params) if needs_cluster else [taps_s]
+        needs_cluster = taps_s.shape[0] >= 4 and _best_stationary_residual_s(taps_s, self.config) > _STATIONARY_P80_MAX_S
+        clusters = _cluster_taps_by_local_tempo(taps_s) if needs_cluster else [taps_s]
         if len(clusters) == 1:
             ctx = build_acoustic_comb_context(phi, eff_scope)
             cands = _score_single_tap_cluster(
-                clusters[0], unbeats_s, ctx, self.config, params, sigma_tap_s=self.sigma_tap_s, eps_out=self.outlier_eps, source_tag="rational_tatum_comb"
+                clusters[0], unbeats_s, ctx, self.config, sigma_tap_s=self.sigma_tap_s, eps_out=self.outlier_eps, source_tag="rational_tatum_comb"
             )
-            return _deduplicate_clock_hypotheses(cands, max_keep=top_k, rel_tol=params.dedup_rel_tol)
+            return _deduplicate_clock_hypotheses(cands, max_keep=top_k, rel_tol=_DEDUP_REL_TOL)
 
         pooled: list[ClockHypothesis] = []
         per_cluster_k = max(2, top_k // len(clusters) + 1)
@@ -579,7 +562,7 @@ class RationalTatumComb:
             cl_hi = min(eff_scope[1], int(round((float(cl[-1]) + 3.0) * 1_000_000.0)))
             ctx_cl = build_acoustic_comb_context(phi, (cl_lo, max(cl_lo + 1_000_000, cl_hi)))
             cl_cands = _score_single_tap_cluster(
-                cl, unbeats_s, ctx_cl, self.config, params, sigma_tap_s=self.sigma_tap_s, eps_out=self.outlier_eps, source_tag="rational_comb_cluster"
+                cl, unbeats_s, ctx_cl, self.config, sigma_tap_s=self.sigma_tap_s, eps_out=self.outlier_eps, source_tag="rational_comb_cluster"
             )
-            pooled.extend(_deduplicate_clock_hypotheses(cl_cands, max_keep=per_cluster_k, rel_tol=params.dedup_rel_tol))
+            pooled.extend(_deduplicate_clock_hypotheses(cl_cands, max_keep=per_cluster_k, rel_tol=_DEDUP_REL_TOL))
         return _deduplicate_clock_hypotheses(pooled, max_keep=max(top_k, len(clusters) * 2), rel_tol=0.020)

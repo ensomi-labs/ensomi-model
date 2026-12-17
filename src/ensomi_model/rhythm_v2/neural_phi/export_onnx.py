@@ -47,11 +47,16 @@ class _PhiThetaOnnxWrapper(nn.Module):
 
 
 def load_phi_theta_checkpoint(ckpt_path: str | Path, device: str = "cpu") -> PhiThetaNet:
-    """Load a trained PhiThetaNet checkpoint strictly onto the requested device."""
+    """Load a trained PhiThetaNet checkpoint strictly onto the requested device (accepting legacy 7-ch head_200)."""
     payload = torch.load(str(ckpt_path), map_location=device, weights_only=False)
     model_cfg = PhiThetaModelConfig.from_dict(payload["model_config"])
     model = PhiThetaNet(model_cfg)
-    model.load_state_dict(payload["state_dict"], strict=True)
+    sd = dict(payload["state_dict"])
+    if "head_200.weight" in sd and sd["head_200.weight"].shape[0] == 7 and model.head_200.out_channels == 6:
+        sd["head_200.weight"] = sd["head_200.weight"][:6]
+    if "head_200.bias" in sd and sd["head_200.bias"].shape[0] == 7 and model.head_200.out_channels == 6:
+        sd["head_200.bias"] = sd["head_200.bias"][:6]
+    model.load_state_dict(sd, strict=True)
     model.to(device).eval()
     return model
 

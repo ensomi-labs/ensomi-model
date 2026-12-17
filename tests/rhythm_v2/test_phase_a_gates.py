@@ -18,6 +18,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import time
@@ -64,7 +65,9 @@ SONG8_JOURNAL = Path("/tmp/song8_rhythm_study/original_session_backup/session/jo
 SONG8_AUDIO = Path(
     "/Users/l/Downloads/hard-songs/08 - weyheyhey !! - I'm Your Daddy (Extended Edition Bluray Box Set Mix).mp3"
 )
-REPORT_DIR = Path("/Users/l/ensomi/ensomi-model/artifacts/rhythm-v2-phase-a-20261215")
+REPORT_DIR = Path(
+    os.environ.get("ENSOMI_PHASE_A_REPORT_DIR", "/Users/l/ensomi/ensomi-model/artifacts/hybrid-l1-prod-20261217")
+)
 REPORT_PATH = REPORT_DIR / "phase_a_gates_report.json"
 
 PHASE_A_SUBPACKAGES: tuple[str, ...] = ("grounding", "objective", "intent", "solver", "surface")

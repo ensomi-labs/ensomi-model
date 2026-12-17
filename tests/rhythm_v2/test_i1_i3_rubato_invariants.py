@@ -33,7 +33,7 @@ from ensomi_model.rhythm_v2.ir import (
 from ensomi_model.rhythm_v2.objective import L3PhysObjective
 from ensomi_model.rhythm_v2.solver.l2_decoder import decode_l2_for_skeleton, is_epoch_l2_editable
 from ensomi_model.rhythm_v2.solver.pipeline import CompositionalSolverV2
-from ensomi_model.rhythm_v2.solver.skeleton_builder import detect_sparse_pchip_ramp_segment
+from ensomi_model.rhythm_v2.solver.switching_dbn import UnifiedSwitchingDBN
 
 
 def _gaussian_pulses(times: np.ndarray, event_times_s: list[float], amp: float, sigma_s: float) -> np.ndarray:
@@ -82,7 +82,6 @@ def _make_synthetic_phi(
         tatum_fine=tf,
         pulse_active=act,
         sigma_pcenter=np.full(n200, 0.012, dtype=np.float32),
-        disp_lag_s=np.zeros(n200, dtype=np.float32),
         times_400=t400,
         hf_roll_density=hf400,
         hf_retrig_wav=np.zeros(n400, dtype=np.float32),
@@ -353,23 +352,24 @@ def test_rubato_has_pin_preserves_pchip_ramp_with_zero_pin_drift() -> None:
         l1Timeline=[L1BreakSpan(id="init_brk", rangeUs=(0, dur_us))],
     )
     solver = CompositionalSolverV2(config=cfg)
+    dbn = UnifiedSwitchingDBN()
     obj = L3PhysObjective()
 
     for label, locks in cases:
-        seg = detect_sparse_pchip_ramp_segment(phi, 0, dur_us, locks, cfg)
-        assert seg is not None, f"{label}: detect_sparse_pchip_ramp_segment collapsed to None on pinned rubato!"
-        assert seg.kind == "ramp"
-        assert any(kf.interpToNext == "pchip" for kf in seg.keyframes)
-        for fp in locks.freePins:
-            assert any(kf.atUs == fp.atUs and kf.pinnedBeatId == fp.beatId for kf in seg.keyframes), f"{label}: FreePin missing"
-        for cs in locks.cueSnaps:
-            assert any(kf.atUs == cs.atUs and kf.pinnedBeatId == cs.beatId for kf in seg.keyframes), f"{label}: CueSnap missing"
-
         doors = ActiveKernelDoors(
             scopeUs=(0, dur_us),
             freePins=[{"beatId": fp.beatId, "atUs": fp.atUs} for fp in locks.freePins],
             cueSnaps=[{"beatId": cs.beatId, "atUs": cs.atUs, "role": cs.role} for cs in locks.cueSnaps],
         )
+        dbn_off = dbn.solve(blank, phi, doors, top_k=1)[0]
+        assert validate_ir(dbn_off.document) == [], f"{label}: DBN document failed validate_ir"
+        dbn_eps = [el for el in dbn_off.document.l1Timeline if isinstance(el, L1PulseEpoch)]
+        assert any(any(kf.interpToNext == "pchip" for kf in ep.keyframes) for ep in dbn_eps)
+        for fp in locks.freePins:
+            assert any(any(kf.atUs == fp.atUs and kf.pinnedBeatId == fp.beatId for kf in ep.keyframes) for ep in dbn_eps)
+        for cs in locks.cueSnaps:
+            assert any(any(kf.atUs == cs.atUs and kf.pinnedBeatId == cs.beatId for kf in ep.keyframes) for ep in dbn_eps)
+
         props = solver.solve(blank, phi, doors=doors, objective=obj)
         assert len(props) >= 1
         ramp_props = []
@@ -386,7 +386,7 @@ def test_rubato_has_pin_preserves_pchip_ramp_with_zero_pin_drift() -> None:
 
 
 def test_b2_interior_pchip_unbeat_lock_rejects_violating_ramp() -> None:
-    """Guardrail #10 (B2): UnbeatLock on an interior non-keyframe PCHIP beat must reject the violating ramp."""
+    """Guardrail #10 (B2): UnbeatLock on an interior non-keyframe PCHIP beat must never be violated in IR."""
     syn_beats_s: list[float] = [0.45]
     for k in range(30):
         frac = min(1.0, float(k) / 28.0)
@@ -400,40 +400,30 @@ def test_b2_interior_pchip_unbeat_lock_rejects_violating_ramp() -> None:
     phi = _make_synthetic_phi(dur_s, syn_beats_s, heavy_times_s=syn_beats_s[::4])
     beats_us = [int(round(t * 1_000_000.0)) for t in syn_beats_s]
     cfg = SolverV2Config()
-
-    base_locks = L3HardLocks(freePins=[FreePinLock(beatId="fp_mid", atUs=beats_us[len(beats_us) // 2])])
-    seg_ref = detect_sparse_pchip_ramp_segment(phi, 0, dur_us, base_locks, cfg)
-    assert seg_ref is not None
-    doc_ref = RhythmGrammarDocument(
-        durationUs=dur_us,
-        sampleRateHz=44_100,
-        l0Gauges={"ep_ref": L0EpochGauge(epochId="ep_ref", meter=MeterSpec(4, 4), downbeatModQ=0)},
-        l1Timeline=[
-            L1PulseEpoch(id="ep_ref", rangeUs=(0, dur_us), junctionFromPrev="song_start", keyframes=list(seg_ref.keyframes))
-        ],
-    )
-    kf_qs = {kf.qRef for kf in seg_ref.keyframes}
-    interior_non_kf = [b for b in render_grammar(doc_ref).beats if b.q not in kf_qs]
-    assert interior_non_kf
-    target_ub = interior_non_kf[len(interior_non_kf) // 2]
-
-    locks_ub = L3HardLocks(
-        freePins=[FreePinLock(beatId="fp_mid", atUs=beats_us[len(beats_us) // 2])],
-        unbeatLocks=[UnbeatLock(unbeatId="ub_interior", atUs=target_ub.atUs, hardRadiusUs=35_000)],
-    )
-    assert detect_sparse_pchip_ramp_segment(phi, 0, dur_us, locks_ub, cfg) is None, (
-        "detect_sparse_pchip_ramp_segment must reject PCHIP ramp violating an interior UnbeatLock"
-    )
-
     blank = RhythmGrammarDocument(
         durationUs=dur_us,
         sampleRateHz=44_100,
         l1Timeline=[L1BreakSpan(id="init_brk", rangeUs=(0, dur_us))],
     )
+    dbn = UnifiedSwitchingDBN()
+    base_doors = ActiveKernelDoors(scopeUs=(0, dur_us), freePins=[{"beatId": "fp_mid", "atUs": beats_us[len(beats_us) // 2]}])
+    doc_ref = dbn.solve(blank, phi, base_doors, top_k=1)[0].document
+    kf_times = {kf.atUs for el in doc_ref.l1Timeline if isinstance(el, L1PulseEpoch) for kf in el.keyframes}
+    interior_non_kf = [b for b in render_grammar(doc_ref).beats if b.atUs not in kf_times]
+    assert interior_non_kf
+    target_ub = interior_non_kf[len(interior_non_kf) // 2]
+
     doors = ActiveKernelDoors(
         scopeUs=(0, dur_us),
         freePins=[{"beatId": "fp_mid", "atUs": beats_us[len(beats_us) // 2]}],
         unbeats=[{"unbeatId": "ub_interior", "atUs": target_ub.atUs, "hardRadiusUs": 35_000}],
+    )
+    for off in dbn.solve(blank, phi, doors, top_k=3):
+        assert validate_ir(off.document) == []
+        assert all(abs(b.atUs - target_ub.atUs) >= 35_000 for b in render_grammar(off.document).beats)
+    locks_ub = L3HardLocks(
+        freePins=[FreePinLock(beatId="fp_mid", atUs=beats_us[len(beats_us) // 2])],
+        unbeatLocks=[UnbeatLock(unbeatId="ub_interior", atUs=target_ub.atUs, hardRadiusUs=35_000)],
     )
     props = CompositionalSolverV2(config=cfg).solve(blank, phi, doors=doors, objective=L3PhysObjective())
     for p in props:

@@ -150,8 +150,6 @@ def _synth_bundle_to_sample(
         ),
         "sigma_pcenter": _fit_1d(clip.sigma_pcenter, t200_len),
         "sigma_mask": _fit_1d(clip.sigma_mask, t200_len),
-        "disp_lag_s": _fit_1d(clip.disp_lag_s, t200_len),
-        "disp_mask": _fit_1d(clip.disp_mask, t200_len),
         "hf_roll_density": _fit_1d(clip.hf_roll_density, t400_len),
         "roll_prob_400": _fit_1d(clip.roll_prob_400, t400_len),
         "roll_mask": _fit_1d(clip.roll_mask, t400_len),
@@ -263,47 +261,21 @@ def _sample_mixed_batch(
     device: torch.device,
 ) -> dict[str, torch.Tensor]:
     items: list[dict[str, np.ndarray]] = []
-    pair_specs: list[tuple[int, int, np.ndarray, np.ndarray]] = []
-
     n_gt = min(cfg.n_gt_per_batch, cfg.batch_size) if gt_tracks else 0
     n_chart = min(cfg.n_chart_per_batch, cfg.batch_size - n_gt) if chart_pool else 0
     n_synth = max(0, cfg.batch_size - n_gt - n_chart)
 
-    gt_items, gt_pairs = sample_gt_batch_items(gt_tracks, n_gt, cfg.chunk_s, rng, _augment_feature_sample)
-    items.extend(gt_items)
-    pair_specs.extend(gt_pairs)
-
-    chart_off = len(items)
-    ch_items, ch_pairs = sample_chart_batch_items(chart_pool, n_chart, rng, _augment_feature_sample)
-    items.extend(ch_items)
-    pair_specs.extend((w + chart_off, c + chart_off, d, m) for w, c, d, m in ch_pairs)
-
+    items.extend(sample_gt_batch_items(gt_tracks, n_gt, cfg.chunk_s, rng, _augment_feature_sample))
+    items.extend(sample_chart_batch_items(chart_pool, n_chart, rng, _augment_feature_sample))
     for _ in range(n_synth):
         raw = synth_pool[int(rng.integers(0, len(synth_pool)))]
         items.append(_augment_feature_sample(raw, rng))
-
-    bsz = len(items)
-    t200_len = int(items[0]["disp_lag_s"].shape[0])
-    pair_clean_idx = np.full(bsz, -1, dtype=np.int64)
-    pair_delta_s = np.zeros((bsz, t200_len), dtype=np.float32)
-    pair_mask = np.zeros((bsz, t200_len), dtype=np.float32)
-    for w_i, c_i, d_arr, m_arr in pair_specs:
-        pair_clean_idx[w_i] = c_i
-        pair_delta_s[w_i] = d_arr
-        pair_mask[w_i] = m_arr
 
     batch: dict[str, torch.Tensor] = {}
     pin = device.type == "cuda"
     for k in items[0]:
         tensor = torch.from_numpy(np.stack([it[k] for it in items], axis=0))
         batch[k] = (tensor.pin_memory() if pin else tensor).to(device=device, non_blocking=pin)
-    for k, np_arr in (
-        ("disp_pair_clean_idx", pair_clean_idx),
-        ("disp_pair_delta_s", pair_delta_s),
-        ("disp_pair_mask", pair_mask),
-    ):
-        t_pair = torch.from_numpy(np_arr)
-        batch[k] = (t_pair.pin_memory() if pin else t_pair).to(device=device, non_blocking=pin)
     return batch
 
 
@@ -533,7 +505,6 @@ def _evaluate_gt_mask_diagnostics(
                 preds = model(x200, x400)
                 p_act = torch.sigmoid(preds["pulse_active_logit"][0].float())
                 p_pa = torch.sigmoid(preds["pulse_attack_logit"][0].float())
-                p_disp = preds["disp_lag_s"][0].float()
                 act_t = torch.from_numpy(tr.pulse_active[i0:i1]).to(device)
                 pa_pk = (torch.from_numpy(tr.pulse_attack[i0:i1]).to(device) >= 0.85) & (torch.from_numpy(tr.pulse_attack_mask[i0:i1]).to(device) > 0.5)
                 sig_t = torch.from_numpy(tr.sigma_pcenter[i0:i1]).to(device)
@@ -542,7 +513,6 @@ def _evaluate_gt_mask_diagnostics(
                     _acc("gt_brk_act_mean", p_act[brk_m])
                     _acc("gt_brk_fpr_052", (p_act[brk_m] >= 0.52).float())
                     _acc("gt_active_act_mean", p_act[active_m])
-                    _acc("gt_clean_disp_ms", p_disp[active_m] * 1000.0)
                     soft_m = active_m & (sig_t >= 0.018)
                     _acc("gt_soft_act_mean", p_act[soft_m])
                     _acc("gt_soft_pk_mean", p_pa[soft_m & pa_pk])
@@ -551,10 +521,6 @@ def _evaluate_gt_mask_diagnostics(
                         quiet_m = active_m & (torch.from_numpy(tr.feat_200[138, i0:i1].astype(np.float32, copy=False)).to(device) <= -0.8)
                         _acc("gt_quiet_act_mean", p_act[quiet_m])
                         _acc("gt_quiet_pk_mean", p_pa[quiet_m & pa_pk])
-                if tr.disp_mask is not None and tr.disp_lag_s is not None:
-                    d_t = torch.from_numpy(tr.disp_lag_s[i0:i1]).to(device)
-                    d_pos = (torch.from_numpy(tr.disp_mask[i0:i1]).to(device) > 0.5) & (d_t > 0.005)
-                    _acc("gt_disp_mae_ms", (p_disp[d_pos] - d_t[d_pos]).abs() * 1000.0)
     finally:
         if was_training:
             model.train()
@@ -577,7 +543,6 @@ def _run_validation_step(
     if val_chart_pool:
         val_cm = _evaluate_validation_pool(model, val_chart_pool, device, batch_size=batch_size)
         val_m["val_chart_loss"] = float(val_cm.get("loss", 0.0))
-        val_m["val_chart_disp_mae_ms"] = float(val_cm.get("chart_disp_mae_ms", 0.0))
         val_loss = val_loss + 0.5 * val_m["val_chart_loss"]
         val_m["combined_loss"] = val_loss
     if gt_tracks:
@@ -601,8 +566,7 @@ def _run_validation_step(
         f"gt_brk_fpr={val_m.get('gt_brk_fpr_052', 0.0):.4f} gt_quiet_act={val_m.get('gt_quiet_act_mean', 0.0):.3f} "
         f"soft_pk={val_m.get('soft_pk_mean', 0.0):.3f} sharp_pk={val_m.get('sharp_pk_mean', 0.0):.3f} "
         f"int_r={val_m.get('sharp_int_ratio', 0.0):.2f}/{val_m.get('soft_int_ratio', 0.0):.2f} "
-        f"acc_r={val_m.get('ah_int_ratio', 0.0):.2f}/{val_m.get('as_int_ratio', 0.0):.2f} "
-        f"disp_ms={val_m.get('disp_mae_ms', 0.0):.1f} gt_disp_ms={val_m.get('gt_disp_mae_ms', 0.0):.1f}",
+        f"acc_r={val_m.get('ah_int_ratio', 0.0):.2f}/{val_m.get('as_int_ratio', 0.0):.2f}",
         flush=True,
     )
     if probe_extra:
@@ -690,7 +654,7 @@ def run_training(
             history.append(rec)
             print(
                 f"[step {step:5d}/{cfg.max_steps}] loss={rec['loss']:.4f} "
-                f"pulse={rec.get('l_pulse', 0.0):.4f} disp_ms={rec.get('disp_mae_ms', 0.0):.1f} "
+                f"pulse={rec.get('l_pulse', 0.0):.4f} "
                 f"lr={lr_now:.2e} elapsed={rec['elapsed_s']:.1f}s",
                 flush=True,
             )

@@ -12,7 +12,7 @@ from `PhiEvidence.accent_heavy`, `accent_sec`, and `tatum_fine`.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 
 import numpy as np
@@ -34,26 +34,22 @@ from ..ir import (
 )
 
 
-@dataclass(frozen=True)
-class SurfaceAccentConfig:
-    """Calibrated voicing and step-role classification hyperparameters for Layer-3 surface decoding."""
-
-    heavy_blend: float = 0.50
-    secondary_blend: float = 0.42
-    fine_blend: float = 0.25
-    global_voicing_floor: float = 3.50
-    global_voicing_percentile: float = 58.0
-    beat_slot_thr_scale: float = 0.82
-    offbeat_slot_thr_scale: float = 1.08
-    heavy_vs_sec_ratio: float = 0.92
-    offbeat_heavy_thr_mult: float = 1.25
-    pickup_heavy_vs_sec_max: float = 0.85
-    weight_base: float = 0.35
-    weight_scale: float = 1.15
-    weight_min: float = 0.25
-    weight_max: float = 1.60
-    rest_step_weight: float = 0.20
-    default_div4_min_period_s: float = 0.36
+_HEAVY_BLEND: float = 0.50
+_SECONDARY_BLEND: float = 0.42
+_FINE_BLEND: float = 0.25
+_GLOBAL_VOICING_FLOOR: float = 3.50
+_GLOBAL_VOICING_PERCENTILE: float = 58.0
+_BEAT_SLOT_THR_SCALE: float = 0.82
+_OFFBEAT_SLOT_THR_SCALE: float = 1.08
+_HEAVY_VS_SEC_RATIO: float = 0.92
+_OFFBEAT_HEAVY_THR_MULT: float = 1.25
+_PICKUP_HEAVY_VS_SEC_MAX: float = 0.85
+_WEIGHT_BASE: float = 0.35
+_WEIGHT_SCALE: float = 1.15
+_WEIGHT_MIN: float = 0.25
+_WEIGHT_MAX: float = 1.60
+_REST_STEP_WEIGHT: float = 0.20
+_DEFAULT_DIV4_MIN_PERIOD_S: float = 0.36
 
 
 def _sliding_max_1d(arr: np.ndarray, size: int) -> np.ndarray:
@@ -75,7 +71,6 @@ def _infer_epoch_tatum_and_swing(
     doc: RhythmGrammarDocument,
     epoch_id: str,
     med_period_s: float,
-    cfg: SurfaceAccentConfig,
 ) -> tuple[int, SwingSpec | None, list[L2MicroSpan]]:
     """Determine active Layer-2 `baseDivision` and `SwingSpec`, preserving tuplets and fast rolls."""
     base_div: int | None = None
@@ -99,7 +94,7 @@ def _infer_epoch_tatum_and_swing(
                 base_div = max(coarse)
 
     if base_div is None:
-        base_div = 4 if med_period_s >= cfg.default_div4_min_period_s else 2
+        base_div = 4 if med_period_s >= _DEFAULT_DIV4_MIN_PERIOD_S else 2
     return base_div, swing, retained_overlays
 
 
@@ -139,14 +134,13 @@ def _decode_single_bar_grouping(
     fine_vals: np.ndarray,
     base_div: int,
     thr_voice: float,
-    cfg: SurfaceAccentConfig,
 ) -> tuple[GroupingSpec, str, float]:
     """Decode `(GroupingSpec, pattern_id, bar_log_posterior)` for a single bar's tatum slots."""
     n_slots = heavy_vals.shape[0]
-    comb = cfg.heavy_blend * heavy_vals + cfg.secondary_blend * sec_vals + cfg.fine_blend * fine_vals
+    comb = _HEAVY_BLEND * heavy_vals + _SECONDARY_BLEND * sec_vals + _FINE_BLEND * fine_vals
 
     is_beat_slot = (np.arange(n_slots) % max(1, base_div)) == 0
-    slot_thr = np.where(is_beat_slot, cfg.beat_slot_thr_scale * thr_voice, cfg.offbeat_slot_thr_scale * thr_voice)
+    slot_thr = np.where(is_beat_slot, _BEAT_SLOT_THR_SCALE * thr_voice, _OFFBEAT_SLOT_THR_SCALE * thr_voice)
     voiced = comb >= slot_thr
 
     if not bool(np.any(voiced)):
@@ -156,7 +150,7 @@ def _decode_single_bar_grouping(
             emitSubdivisions=False,
             activeStepMask=[False],
             stepRoles=["secondary"],
-            stepWeights=[cfg.weight_min],
+            stepWeights=[_WEIGHT_MIN],
         )
         return grp_rest, f"d{base_div}_rest_{n_slots}", -0.2
 
@@ -179,17 +173,17 @@ def _decode_single_bar_grouping(
 
         on_beat = (pos % max(1, base_div)) == 0
         pre_beat = ((pos + 1) % max(1, base_div)) == 0
-        if h_v >= cfg.heavy_vs_sec_ratio * s_v and (on_beat or h_v >= cfg.offbeat_heavy_thr_mult * thr_voice):
+        if h_v >= _HEAVY_VS_SEC_RATIO * s_v and (on_beat or h_v >= _OFFBEAT_HEAVY_THR_MULT * thr_voice):
             roles.append("heavy")
-        elif not on_beat and pre_beat and h_v < cfg.pickup_heavy_vs_sec_max * s_v:
+        elif not on_beat and pre_beat and h_v < _PICKUP_HEAVY_VS_SEC_MAX * s_v:
             roles.append("pickup")
         else:
             roles.append("secondary")
 
         w_norm = (
-            float(np.clip(cfg.weight_base + cfg.weight_scale * (c_v / scale_w), cfg.weight_min, cfg.weight_max))
+            float(np.clip(_WEIGHT_BASE + _WEIGHT_SCALE * (c_v / scale_w), _WEIGHT_MIN, _WEIGHT_MAX))
             if is_act
-            else cfg.rest_step_weight
+            else _REST_STEP_WEIGHT
         )
         weights.append(round(w_norm, 3))
 
@@ -243,8 +237,6 @@ def _build_scope_only_view(
 class SurfaceAccentDecoder:
     """Fast `< 15 ms` conditional post-L1/L2 bar-by-bar accent decoder implementing `Layer3SurfaceDecoder`."""
 
-    config: SurfaceAccentConfig = field(default_factory=SurfaceAccentConfig)
-
     def decode_surface(
         self,
         doc: RhythmGrammarDocument,
@@ -272,7 +264,6 @@ class SurfaceAccentDecoder:
         if not unlocked_eps:
             return Layer3SurfaceResult(scope_us=eff_scope, document=copy.copy(doc), decoded_bar_count=0)
 
-        cfg = self.config
         i0 = int(np.searchsorted(phi.times_200, lo_us * 1e-6 - 0.10, side="left"))
         i1 = int(np.searchsorted(phi.times_200, hi_us * 1e-6 + 0.20, side="right"))
         t200 = phi.times_200[i0:i1]
@@ -282,8 +273,8 @@ class SurfaceAccentDecoder:
         h_env = _sliding_max_1d(phi.accent_heavy[i0:i1].astype(np.float64), 5)
         s_env = _sliding_max_1d(phi.accent_sec[i0:i1].astype(np.float64), 5)
         f_env = _sliding_max_1d(phi.tatum_fine[i0:i1].astype(np.float64), 3)
-        comb_all = cfg.heavy_blend * h_env + cfg.secondary_blend * s_env + cfg.fine_blend * f_env
-        thr_global = max(cfg.global_voicing_floor, float(np.percentile(comb_all, cfg.global_voicing_percentile)))
+        comb_all = _HEAVY_BLEND * h_env + _SECONDARY_BLEND * s_env + _FINE_BLEND * f_env
+        thr_global = max(_GLOBAL_VOICING_FLOOR, float(np.percentile(comb_all, _GLOBAL_VOICING_PERCENTILE)))
 
         rend_scope = render_grammar(_build_scope_only_view(doc, unlocked_eps, []))
         beats_by_ep: dict[str, list[RenderedBeat]] = {}
@@ -305,7 +296,7 @@ class SurfaceAccentDecoder:
                 continue
 
             med_p_s = float(np.median(np.diff([b.atUs * 1e-6 for b in ep_beats])))
-            base_div, swing, overlays = _infer_epoch_tatum_and_swing(doc, el.id, med_p_s, cfg)
+            base_div, swing, overlays = _infer_epoch_tatum_and_swing(doc, el.id, med_p_s)
             emitted_spans.extend(overlays)
 
             gauge = doc.gauge_for(el.id)
@@ -324,7 +315,6 @@ class SurfaceAccentDecoder:
                     np.interp(slot_ts, t200, f_env),
                     base_div,
                     thr_global,
-                    cfg,
                 )
                 q0 = bar_b[0].q
                 emitted_spans.append(
