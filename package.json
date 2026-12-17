@@ -5,7 +5,8 @@
   "license": "Apache-2.0",
   "scripts": {
     "alint": "alint",
-    "alint:diff": "bash tools/run_alint_diff.sh"
+    "alint:diff": "bash tools/run_alint_diff.sh",
+    "alint:audit": "alint --config alint.audit.config.ts --no-cache src/ensomi_model/rhythm_v2"
   },
   "devDependencies": {
     "@alint-js/cli": "0.9.1",

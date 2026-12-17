@@ -6,6 +6,8 @@ uv.lock
 node_modules/
 .alint/*
 !.alint/config.toml
+!.alint/fixtures/
+!.alint/fixtures/**
 __pycache__/
 *.py[cod]
 *.egg-info/
@@ -17,3 +19,6 @@ __pycache__/
 .agents/skills/research-relay
 # research-relay local files
 /artifacts/private/
+# research-relay local files
+/.agent/skills/research-relay
+/.agents/hooks.json

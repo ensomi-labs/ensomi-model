@@ -32,6 +32,7 @@ from .base import (
     NeuralPhiConfig,
     gaussian_peak_to_hz_gain,
 )
+from .eval_contract import build_holdout_eval_contract
 from .extractor import NeuralPhiExtractorV1
 from .features import FPS_200, FPS_400, TARGET_SR, load_audio_segment
 from .synth_generator import SYNTH_REGIMES, generate_synthetic_clip
@@ -672,6 +673,7 @@ def run_blind_gate4_evaluation(
             "schema": "ensomi.rhythm_v2.phase_b_gate4_report.v1",
             "model_path": str(model_path),
             "holdout_track_ids": sorted(GT_HOLDOUT_TRACK_IDS),
+            "eval_contract": build_holdout_eval_contract(holdout_results),
             "onnx_benchmark": onnx_report,
             "holdout_tracks": holdout_results,
             "smc_weak_transient": smc_res,

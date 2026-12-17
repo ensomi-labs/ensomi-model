@@ -321,7 +321,7 @@ def test_tier1_arch_checker_catches_negative_cases(tmp_path: Path) -> None:
     assert not any(Path(v.path).name == "polish.py" for v in violations)
     assert ("bloated.py", "max-file-lines") in by_file_and_rule
     assert ("no_license.py", "spdx-header") in by_file_and_rule
-    assert ("train.py", "holdout-isolation") in by_file_and_rule
+    assert ("train.py", "holdout-leak") in by_file_and_rule
     assert not any(Path(v.path).name == "holdout_eval.py" for v in violations)
     assert ("complex.py", "max-func-lines") in by_file_and_rule
     assert ("complex.py", "max-func-branches") in by_file_and_rule
