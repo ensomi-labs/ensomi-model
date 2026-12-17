@@ -22,7 +22,7 @@ Include intended staged, unstaged, and untracked files; never bundle unrelated d
 
 Select checks that would fail on a regression of the changed behavior:
 - **Workspace docs, licenses, and skill sync:** run `~/ensomi/bin/check-workspace` (includes `~/ensomi/bin/sync-skills --check`) and `git diff --check`.
-- **`rhythm_v2` architecture & semantic gates:** run `python3 tools/check_rhythm_v2_arch.py`, `pnpm alint:diff` (and `pnpm alint:audit` for cross-file/subsystem refactors), plus owning `tests/rhythm_v2/` pytest suites (`PYTHONPATH=src /Users/l/ensomi/ensomi-model/.venv/bin/pytest ...`).
+- **`rhythm_v2` architecture & semantic gates:** run `python3 tools/check_rhythm_v2_arch.py`, `pnpm alint:diff` (and `pnpm alint:audit` for cross-file/subsystem refactors), plus owning `tests/rhythm_v2/` pytest suites (`PYTHONPATH=src <ensomi-model-venv>/bin/pytest ...`).
 - **Other Python packages / packaging / deps:** run owning `tests/` with `--group dev` and explicit accelerator extras (`--extra mps` on Apple Silicon, `--extra cuda` on NVIDIA Linux; `--extra render` for Reamber). Run `tests/test_package_layout.py` for package-data edits and `uv lock` when `pyproject.toml` deps or Python range change.
 - **TypeScript / Rust / Swift repos:** run the repo's canonical gate (`npm run check` in `ensomi`, `cargo test` in `ensomi-runtime`, `Tools/mac.sh` in `ensomi-app`).
 - **Skills & visible strings:** verify YAML frontmatter (`name:` matches directory), links, and behavior tests for CLI errors, prompts, or protocol text.

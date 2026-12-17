@@ -100,7 +100,11 @@ function buildProjectAuditDigest(root: string, target: ProjectTarget): string {
     }
   }
 
-  const baseRef = process.env.ALINT_BASE_REF || 'main'
+  const baseRef =
+    process.env.ALINT_BASE_REF ||
+    (typeof budget.baseline_commit === 'string' && budget.baseline_commit.trim().length > 0
+      ? budget.baseline_commit.trim()
+      : 'main')
   const committedStat = safeExec('git', ['diff', '--stat', `${baseRef}...HEAD`, '--', 'src/ensomi_model/rhythm_v2'], root)
   const workingStat = safeExec('git', ['diff', '--stat', '--', 'src/ensomi_model/rhythm_v2'], root)
   const changedFiles = Array.from(

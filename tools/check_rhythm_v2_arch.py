@@ -115,7 +115,7 @@ HOLDOUT_LITERAL_RE = re.compile(
 BRANCH_AST_TYPES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.Match)
 
 TRIVIAL_FLOATS: frozenset[float] = frozenset({0.0, 1.0, -1.0, 2.0, 0.5, 1e-6, 1e6, 1000.0})
-FFT_BANNED_CALLS: frozenset[str] = frozenset({"fft", "rfft", "irfft", "stft"})
+FFT_BANNED_CALLS: frozenset[str] = frozenset({"fft", "ifft", "rfft", "irfft", "stft", "istft"})
 FFT_ALLOWED_LAYERS: frozenset[str] = frozenset({"grounding", "neural_phi"})
 SUPERVISED_NEURAL_FILES: tuple[str, ...] = (
     "neural_phi/losses.py",
@@ -383,6 +383,15 @@ def _is_numeric_default(node: ast.AST | None) -> bool:
         return True
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
         return _is_numeric_default(node.operand)
+    if isinstance(node, ast.Call):
+        fn = node.func
+        is_dc_field = (isinstance(fn, ast.Name) and fn.id == "field") or (
+            isinstance(fn, ast.Attribute) and fn.attr == "field"
+        )
+        if is_dc_field:
+            for kw in node.keywords:
+                if kw.arg == "default":
+                    return _is_numeric_default(kw.value)
     return False
 
 

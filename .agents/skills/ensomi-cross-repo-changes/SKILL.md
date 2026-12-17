@@ -7,7 +7,7 @@ description: Keep facts that several Ensomi repositories state in agreement. Use
 
 Whoever changes a shared fact makes every Ensomi repository agree with it in
 the same round and leaves none of that work to someone else.
-[`docs/ecosystem.md`](../../../docs/ecosystem.md) says where each fact is
+`ensomi-model/docs/ecosystem.md` says where each fact is
 defined and what a change affects.
 
 1. **Change the source, then everything it reaches.** Edit the fact where it
