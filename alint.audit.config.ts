@@ -23,7 +23,8 @@ import languagesPlugin from '@alint-js/languages'
 import { array, description, number, object, optional, picklist, pipe, string } from 'valibot'
 
 const TARGET_MODEL_ID = 'gemini-4-neon'
-const AUDIT_SCHEMA_VERSION = 2
+const AUDIT_SCHEMA_VERSION = 3
+const MAX_DIFF_EXCERPT_CHARS = 20 * 1024
 
 const auditFindingSchema = pipe(
   object({
@@ -77,6 +78,22 @@ function safeExec(cmd: string, args: readonly string[], cwd: string): string {
   }
 }
 
+function gitOk(args: readonly string[], cwd: string): boolean {
+  try {
+    execFileSync('git', args, { cwd, stdio: 'ignore' })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function truncateExcerpt(text: string, maxChars: number): string {
+  if (text.length <= maxChars) {
+    return text
+  }
+  return `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars]`
+}
+
 function buildProjectAuditDigest(root: string, target: ProjectTarget): string {
   const archSummaryRaw = safeExec(
     'python3',
@@ -105,15 +122,29 @@ function buildProjectAuditDigest(root: string, target: ProjectTarget): string {
     (typeof budget.baseline_commit === 'string' && budget.baseline_commit.trim().length > 0
       ? budget.baseline_commit.trim()
       : 'main')
-  const committedStat = safeExec('git', ['diff', '--stat', `${baseRef}...HEAD`, '--', 'src/ensomi_model/rhythm_v2'], root)
-  const workingStat = safeExec('git', ['diff', '--stat', '--', 'src/ensomi_model/rhythm_v2'], root)
+  const baseRefValid = gitOk(['rev-parse', '--verify', '--quiet', `${baseRef}^{commit}`], root)
+  const baseRefError = baseRefValid
+    ? null
+    : `Invalid or unfetched baseRef '${baseRef}' (cannot resolve '${baseRef}^{commit}')`
+
+  const gitBase = ['-c', 'core.quotePath=false']
+  const committedStat = baseRefValid
+    ? safeExec('git', [...gitBase, 'diff', '--stat', `${baseRef}...HEAD`, '--', 'src/ensomi_model/rhythm_v2'], root)
+    : ''
+  const workingStat = safeExec('git', [...gitBase, 'diff', '--stat', '--', 'src/ensomi_model/rhythm_v2'], root)
   const changedFiles = Array.from(
     new Set(
       [
-        safeExec('git', ['diff', '--name-only', `${baseRef}...HEAD`, '--', 'src/ensomi_model/rhythm_v2'], root),
-        safeExec('git', ['diff', '--name-only', '--', 'src/ensomi_model/rhythm_v2'], root),
-        safeExec('git', ['diff', '--cached', '--name-only', '--', 'src/ensomi_model/rhythm_v2'], root),
-        safeExec('git', ['ls-files', '--others', '--exclude-standard', '--', 'src/ensomi_model/rhythm_v2'], root),
+        baseRefValid
+          ? safeExec(
+              'git',
+              [...gitBase, 'diff', '--name-only', `${baseRef}...HEAD`, '--', 'src/ensomi_model/rhythm_v2'],
+              root,
+            )
+          : '',
+        safeExec('git', [...gitBase, 'diff', '--name-only', '--', 'src/ensomi_model/rhythm_v2'], root),
+        safeExec('git', [...gitBase, 'diff', '--cached', '--name-only', '--', 'src/ensomi_model/rhythm_v2'], root),
+        safeExec('git', [...gitBase, 'ls-files', '--others', '--exclude-standard', '--', 'src/ensomi_model/rhythm_v2'], root),
       ]
         .join('\n')
         .split('\n')
@@ -122,8 +153,37 @@ function buildProjectAuditDigest(root: string, target: ProjectTarget): string {
     ),
   ).sort()
 
+  const diffSections: string[] = []
+  if (baseRefValid && changedFiles.length > 0) {
+    const committedDiff = safeExec(
+      'git',
+      [...gitBase, 'diff', '-U1', `${baseRef}...HEAD`, '--', ...changedFiles],
+      root,
+    )
+    if (committedDiff) {
+      diffSections.push(`# committed (${baseRef}...HEAD)\n${committedDiff}`)
+    }
+  }
+  const stagedDiff = safeExec('git', [...gitBase, 'diff', '-U1', '--cached', '--', 'src/ensomi_model/rhythm_v2'], root)
+  if (stagedDiff) {
+    diffSections.push(`# staged\n${stagedDiff}`)
+  }
+  const unstagedDiff = safeExec('git', [...gitBase, 'diff', '-U1', '--', 'src/ensomi_model/rhythm_v2'], root)
+  if (unstagedDiff) {
+    diffSections.push(`# unstaged\n${unstagedDiff}`)
+  }
+  const diffExcerpt = diffSections.length > 0 ? truncateExcerpt(diffSections.join('\n\n'), MAX_DIFF_EXCERPT_CHARS) : '(none)'
+
   const digest = {
     indexed_file_count: target.files.length,
+    base_ref: baseRef,
+    base_ref_error: baseRefError,
+    budget_ceilings: {
+      baseline_commit: budget.baseline_commit ?? null,
+      max_package_src_loc: budget.max_package_src_loc ?? null,
+      max_config_fields_total: budget.max_config_fields_total ?? null,
+      max_non_synth_magic_floats: budget.max_non_synth_magic_floats ?? null,
+    },
     clean_targets: {
       target_clean_src_loc: budget.target_clean_src_loc ?? null,
       target_clean_config_fields: budget.target_clean_config_fields ?? null,
@@ -134,12 +194,17 @@ function buildProjectAuditDigest(root: string, target: ProjectTarget): string {
       total_config_fields: archSummary.total_config_fields ?? null,
       layer_config_fields: archSummary.layer_config_fields ?? {},
       non_synth_magic_floats: archSummary.non_synth_magic_floats ?? null,
+      single_use_configs: archSummary.single_use_configs ?? [],
+      dead_contract_heads: archSummary.dead_contract_heads ?? [],
+      downstream_fft_calls: archSummary.downstream_fft_calls ?? {},
+      violation_count: archSummary.violation_count ?? null,
     },
     top_config_dataclasses: archSummary.top_configs ?? [],
     known_legacy_debt: budget.known_legacy_debt ?? {},
     changed_files_in_scope: changedFiles,
     git_diff_stat_committed: committedStat || '(none)',
     git_diff_stat_working_tree: workingStat || '(none)',
+    git_diff_excerpt: diffExcerpt,
   }
   return JSON.stringify(digest, null, 2)
 }

@@ -174,3 +174,67 @@ def test_stale_legacy_debt_enforces_monotonic_shrinkage(tmp_path: Path) -> None:
     viols = checker.lint_rhythm_v2_tree(pkg, tools, tmp_path, budget_path=budget_path)
     stale = [v for v in viols if v.rule == "stale-legacy-debt"]
     assert len(stale) == 3
+
+    # allowed <= 0 in downstream_fft_calls must also flag stale-legacy-debt.
+    budget["known_legacy_debt"]["single_use_configs"] = []
+    budget["known_legacy_debt"]["dead_contract_heads"] = []
+    budget["known_legacy_debt"]["downstream_fft_calls"] = {"solver/zero_entry.py": 0}
+    budget_path.write_text(json.dumps(budget, indent=2) + "\n", encoding="utf-8")
+    viols_zero = checker.lint_rhythm_v2_tree(pkg, tools, tmp_path, budget_path=budget_path)
+    assert any(v.rule == "stale-legacy-debt" and "zero_entry.py" in v.message for v in viols_zero)
+
+
+def test_hardened_ast_checks_synth_scope_fft_aliases_and_replace_overrides(tmp_path: Path) -> None:
+    checker = _load_checker()
+    pkg, tools = _make_minimal_pkg(tmp_path)
+    # 1. Legitimate config overridden via dataclasses.replace(...) in another module must NOT trigger config-laundering.
+    (pkg / "objective" / "cfg.py").write_text(
+        SPDX_HEADER
+        + "from dataclasses import dataclass\n\n"
+        + "@dataclass(frozen=True)\n"
+        + "class TunedParams:\n"
+        + "    w1: float = 0.13\n"
+        + "    w2: float = 0.27\n"
+        + "    w3: float = 0.41\n"
+        + "    w4: float = 0.63\n"
+        + "    w5: float = 0.77\n"
+        + "    w6: float = 0.91\n",
+        encoding="utf-8",
+    )
+    (pkg / "solver" / "use_cfg.py").write_text(
+        SPDX_HEADER
+        + "from dataclasses import replace\n"
+        + "from ensomi_model.rhythm_v2.objective.cfg import TunedParams\n\n"
+        + "def adjust(cfg: TunedParams) -> TunedParams:\n"
+        + "    return replace(cfg, w1=0.25)\n",
+        encoding="utf-8",
+    )
+    # 2. synth_*.py inside neural_phi/ is exempt from magic-float counting.
+    (pkg / "neural_phi" / "synth_ok.py").write_text(
+        SPDX_HEADER + "VALS = (0.1234, 0.5678, 0.9123)\n",
+        encoding="utf-8",
+    )
+    budget_path = _write_tight_budget(checker, pkg, tools, tmp_path)
+    assert checker.lint_rhythm_v2_tree(pkg, tools, tmp_path, budget_path=budget_path) == []
+
+    # 3. synth_*.py outside neural_phi/ MUST count magic floats (no rename bypass!).
+    (pkg / "solver" / "synth_sneaky.py").write_text(
+        SPDX_HEADER + "VALS = (0.1234, 0.5678)\n",
+        encoding="utf-8",
+    )
+    # 4. Aliased numpy.fft import and ND/2D/Hermitian FFT variants MUST trigger downstream-fft.
+    (pkg / "surface" / "fft_bypass.py").write_text(
+        SPDX_HEADER
+        + "from numpy.fft import rfft as my_spec\n"
+        + "import numpy as np\n"
+        + "def f(x):\n"
+        + "    return my_spec(x), np.fft.rfft2(x), np.fft.hfft(x)\n",
+        encoding="utf-8",
+    )
+    viols = checker.lint_rhythm_v2_tree(pkg, tools, tmp_path, budget_path=budget_path)
+    assert any(v.rule == "magic-float-ratchet" for v in viols)
+    fft_viols = [v for v in viols if v.rule == "downstream-fft" and "fft_bypass.py" in v.path]
+    assert len(fft_viols) == 3
+    assert any("import:numpy.fft" in v.message for v in fft_viols)
+    assert any("'rfft2'" in v.message for v in fft_viols)
+    assert any("'hfft'" in v.message for v in fft_viols)

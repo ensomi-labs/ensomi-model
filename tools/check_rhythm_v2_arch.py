@@ -115,7 +115,26 @@ HOLDOUT_LITERAL_RE = re.compile(
 BRANCH_AST_TYPES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.Match)
 
 TRIVIAL_FLOATS: frozenset[float] = frozenset({0.0, 1.0, -1.0, 2.0, 0.5, 1e-6, 1e6, 1000.0})
-FFT_BANNED_CALLS: frozenset[str] = frozenset({"fft", "ifft", "rfft", "irfft", "stft", "istft"})
+FFT_BANNED_CALLS: frozenset[str] = frozenset(
+    {
+        "fft",
+        "ifft",
+        "rfft",
+        "irfft",
+        "fft2",
+        "ifft2",
+        "rfft2",
+        "irfft2",
+        "fftn",
+        "ifftn",
+        "rfftn",
+        "irfftn",
+        "hfft",
+        "ihfft",
+        "stft",
+        "istft",
+    }
+)
 FFT_ALLOWED_LAYERS: frozenset[str] = frozenset({"grounding", "neural_phi"})
 SUPERVISED_NEURAL_FILES: tuple[str, ...] = (
     "neural_phi/losses.py",
@@ -442,11 +461,76 @@ def _collect_dataclass_configs(modules: list[_ParsedModule]) -> list[dict[str, A
     return configs
 
 
+def _annotation_mentions_class(ann: ast.AST | None, cls_name: str) -> bool:
+    if ann is None:
+        return False
+    for sub in ast.walk(ann):
+        if isinstance(sub, ast.Name) and sub.id == cls_name:
+            return True
+        if isinstance(sub, ast.Attribute) and sub.attr == cls_name:
+            return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and cls_name in sub.value:
+            return True
+    return False
+
+
+def _is_ctor_of(node: ast.AST | None, cls_name: str) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    if isinstance(fn, ast.Name) and fn.id == cls_name:
+        return True
+    if isinstance(fn, ast.Attribute) and fn.attr == cls_name:
+        return True
+    return (
+        isinstance(fn, ast.Attribute)
+        and fn.attr == "from_dict"
+        and isinstance(fn.value, ast.Name)
+        and fn.value.id == cls_name
+    )
+
+
+def _collect_typed_vars(tree: ast.AST, cls_name: str) -> tuple[set[str], set[str], set[str], bool]:
+    """Return (var_names_of_cls, attr_names_of_cls, dataclasses_module_aliases, module_refs_cls)."""
+    var_names: set[str] = set()
+    attr_names: set[str] = set()
+    dc_aliases: set[str] = {"dataclasses"}
+    refs_cls = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "dataclasses":
+                    dc_aliases.add(alias.asname or "dataclasses")
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name == cls_name:
+                    refs_cls = True
+        elif isinstance(node, ast.Name) and node.id == cls_name:
+            refs_cls = True
+        elif isinstance(node, ast.Attribute) and node.attr == cls_name:
+            refs_cls = True
+        elif isinstance(node, ast.arg) and _annotation_mentions_class(node.annotation, cls_name):
+            var_names.add(node.arg)
+        elif isinstance(node, ast.AnnAssign) and _annotation_mentions_class(node.annotation, cls_name):
+            if isinstance(node.target, ast.Name):
+                var_names.add(node.target.id)
+            elif isinstance(node.target, ast.Attribute):
+                attr_names.add(node.target.attr)
+        elif isinstance(node, ast.Assign) and _is_ctor_of(node.value, cls_name):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    var_names.add(target.id)
+                elif isinstance(target, ast.Attribute):
+                    attr_names.add(target.attr)
+    return var_names, attr_names, dc_aliases, refs_cls
+
+
 def _count_production_overrides(cls_name: str, defining_rel_posix: str, modules: list[_ParsedModule]) -> int:
     overrides = 0
     for mod in modules:
         if mod.rel_to_pkg_posix == defining_rel_posix:
             continue
+        var_names, attr_names, dc_aliases, refs_cls = _collect_typed_vars(mod.tree, cls_name)
         for node in ast.walk(mod.tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -463,6 +547,27 @@ def _count_production_overrides(cls_name: str, defining_rel_posix: str, modules:
                 and (node.args or node.keywords)
             ):
                 overrides += 1
+            elif (
+                len(node.args) == 1
+                and bool(node.keywords)
+                and (
+                    (isinstance(fn, ast.Name) and fn.id == "replace")
+                    or (
+                        isinstance(fn, ast.Attribute)
+                        and fn.attr == "replace"
+                        and isinstance(fn.value, ast.Name)
+                        and fn.value.id in dc_aliases
+                    )
+                )
+            ):
+                target = node.args[0]
+                if (
+                    _is_ctor_of(target, cls_name)
+                    or (isinstance(target, ast.Name) and target.id in var_names)
+                    or (isinstance(target, ast.Attribute) and target.attr in attr_names)
+                    or (refs_cls and not var_names and not attr_names)
+                ):
+                    overrides += 1
     return overrides
 
 
@@ -507,18 +612,35 @@ def _find_dead_contract_heads(modules: list[_ParsedModule]) -> tuple[str, dict[s
     return contracts.rel_path, phi_fields, sorted(supervised - consumed)
 
 
+def _is_fft_module_name(mod_name: str) -> bool:
+    parts = mod_name.split(".")
+    return "fft" in parts and parts[0] in {"numpy", "scipy", "torch"}
+
+
 def _find_downstream_fft_calls(modules: list[_ParsedModule]) -> dict[str, list[tuple[str, int, str]]]:
     found: dict[str, list[tuple[str, int, str]]] = defaultdict(list)
     for mod in modules:
         if mod.layer in FFT_ALLOWED_LAYERS:
             continue
         for node in ast.walk(mod.tree):
-            if not isinstance(node, ast.Call):
-                continue
-            fn = node.func
-            call_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
-            if call_name in FFT_BANNED_CALLS:
-                found[mod.rel_to_pkg_posix].append((mod.rel_path, node.lineno, call_name))
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if _is_fft_module_name(alias.name):
+                        found[mod.rel_to_pkg_posix].append((mod.rel_path, node.lineno, f"import:{alias.name}"))
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                if _is_fft_module_name(node.module):
+                    found[mod.rel_to_pkg_posix].append((mod.rel_path, node.lineno, f"import:{node.module}"))
+                elif node.module in {"numpy", "scipy", "torch"}:
+                    for alias in node.names:
+                        if alias.name == "fft":
+                            found[mod.rel_to_pkg_posix].append(
+                                (mod.rel_path, node.lineno, f"import:{node.module}.fft")
+                            )
+            elif isinstance(node, ast.Call):
+                fn = node.func
+                call_name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if call_name in FFT_BANNED_CALLS:
+                    found[mod.rel_to_pkg_posix].append((mod.rel_path, node.lineno, call_name))
     return dict(found)
 
 
@@ -543,7 +665,7 @@ def _compute_metrics(modules: list[_ParsedModule]) -> dict[str, Any]:
     for mod in modules:
         if mod.layer is not None:
             layer_loc[mod.layer] = layer_loc.get(mod.layer, 0) + len(mod.lines)
-        if not mod.file_path.name.startswith("synth_"):
+        if not (mod.layer == "neural_phi" and mod.file_path.name.startswith("synth_")):
             non_synth_magic_floats += _count_magic_floats(mod.tree)
 
     configs = _collect_dataclass_configs(modules)
@@ -723,7 +845,7 @@ def _check_budget_and_anti_goodhart(
     if not no_legacy_debt and budget is not None:
         for rel_posix, allowed in sorted(debt_fft.items()):
             actual = len(found_fft.get(rel_posix, []))
-            if actual < allowed:
+            if allowed <= 0 or actual < allowed:
                 violations.append(
                     ArchViolation(
                         path=budget_rel,

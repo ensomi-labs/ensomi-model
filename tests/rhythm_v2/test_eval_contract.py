@@ -95,3 +95,20 @@ def test_format_eval_summary_and_holdout_contract() -> None:
     assert holdout_contract["holdout_track_count"] == 2
     assert holdout_contract["metric_roles"]["cold_top1"] == "diagnostic_only"
     assert holdout_contract["metric_roles"]["hitl_top1"] == "primary"
+
+
+def test_rejects_bool_string_bytes_and_non_mapping_inputs() -> None:
+    for bad in (True, False, "0.20", b"0.20", bytearray(b"0.20")):
+        with pytest.raises(ValueError, match="finite numeric"):
+            evaluate_promotion_decision("hitl_top1", delta=bad, se=0.05)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="finite numeric"):
+            evaluate_promotion_decision("hitl_top1", delta=0.2, se=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="finite numeric"):
+            format_eval_summary({"hitl_top1": {"value": bad, "se": 0.05}})  # type: ignore[dict-item]
+
+    with pytest.raises(ValueError, match="metrics must be a mapping"):
+        format_eval_summary(["hitl_top1"])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be a mapping"):
+        format_eval_summary({"hitl_top1": 0.81})  # type: ignore[dict-item]
+    with pytest.raises(ValueError, match="must be a mapping"):
+        format_eval_summary({"hitl_top1": ["not", "a", "dict"]})  # type: ignore[dict-item]

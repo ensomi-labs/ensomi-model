@@ -11,7 +11,17 @@ if [[ "$#" -gt 0 ]]; then
   exec pnpm exec alint "$@"
 fi
 
-BASE_REF="${ALINT_BASE_REF:-main}"
+if [[ -n "${ALINT_BASE_REF:-}" ]]; then
+  BASE_REF="$ALINT_BASE_REF"
+else
+  BASE_REF="$(python3 -c 'import json, pathlib; p = pathlib.Path("tools/arch_budget.json"); d = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}; v = str(d.get("baseline_commit") or "").strip(); print(v or "main")')"
+fi
+
+if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}" >/dev/null; then
+  echo "ERROR: Invalid or unfetched ALINT_BASE_REF '${BASE_REF}' (cannot resolve '${BASE_REF}^{commit}')." >&2
+  exit 1
+fi
+
 CHANGED_FILES=()
 while IFS= read -r rel_path; do
   [[ -z "$rel_path" ]] && continue
@@ -20,10 +30,10 @@ while IFS= read -r rel_path; do
   fi
 done < <(
   {
-    git diff --name-only --diff-filter=ACMR "${BASE_REF}...HEAD" 2>/dev/null || true
-    git diff --name-only --diff-filter=ACMR --cached 2>/dev/null || true
-    git diff --name-only --diff-filter=ACMR 2>/dev/null || true
-    git ls-files --others --exclude-standard -- src/ensomi_model/rhythm_v2 2>/dev/null || true
+    git -c core.quotePath=false diff --name-only --diff-filter=ACMR "${BASE_REF}...HEAD" -- src/ensomi_model/rhythm_v2
+    git -c core.quotePath=false diff --name-only --diff-filter=ACMR --cached -- src/ensomi_model/rhythm_v2
+    git -c core.quotePath=false diff --name-only --diff-filter=ACMR -- src/ensomi_model/rhythm_v2
+    git -c core.quotePath=false ls-files --others --exclude-standard -- src/ensomi_model/rhythm_v2
   } | sort -u
 )
 

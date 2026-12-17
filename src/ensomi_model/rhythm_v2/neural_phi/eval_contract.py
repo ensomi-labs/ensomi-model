@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 from typing import Any
 
@@ -31,6 +32,8 @@ def metric_role(metric_name: str, roles: dict[str, str] | None = None) -> str:
 
 
 def _to_finite(value: Any, label: str, *, non_negative: bool = False) -> float:
+    if isinstance(value, (bool, str, bytes, bytearray)):
+        raise ValueError(f"{label} must be finite numeric, got {value!r}")
     try:
         val = float(value)
     except (TypeError, ValueError) as exc:
@@ -49,16 +52,9 @@ def evaluate_promotion_decision(
     higher_is_better: bool = True,
     roles: dict[str, str] | None = None,
 ) -> str:
-    """Gate promotion on a primary HITL metric outside the 2*SE noise floor.
-
-    Raises ValueError for diagnostic_only metrics or invalid noise-floor metadata.
-    Returns 'WITHIN_NOISE', 'PROMOTE', or 'REGRESS'.
-    """
+    """Gate promotion on a primary HITL metric outside the 2*SE noise floor (WITHIN_NOISE/PROMOTE/REGRESS)."""
     if metric_role(metric_name, roles=roles) == "diagnostic_only":
-        raise ValueError(
-            f"Cannot gate or block promotion on diagnostic_only metric {metric_name!r}; "
-            f"primary_axis is {PRIMARY_EVAL_AXIS!r}."
-        )
+        raise ValueError(f"Cannot gate/block promotion on diagnostic_only metric {metric_name!r} (primary_axis={PRIMARY_EVAL_AXIS!r}).")
     d_val = _to_finite(delta, "delta")
     eff_se = _to_finite(se, "se", non_negative=True)
     if ckpt_sd is not None:
@@ -72,7 +68,7 @@ def evaluate_promotion_decision(
 
 
 def format_eval_summary(
-    metrics: dict[str, dict[str, float | None]],
+    metrics: Mapping[str, Mapping[str, float | None]],
     *,
     primary_axis: str = PRIMARY_EVAL_AXIS,
     ckpt_sd: float | None = None,
@@ -81,10 +77,14 @@ def format_eval_summary(
     """Validate and format an evaluation summary with explicit roles and ±SE metadata."""
     if primary_axis != PRIMARY_EVAL_AXIS:
         raise ValueError(f"primary_axis must be {PRIMARY_EVAL_AXIS!r}, got {primary_axis!r}")
+    if not isinstance(metrics, Mapping):
+        raise ValueError(f"metrics must be a mapping, got {type(metrics).__name__}")
     top_ckpt_sd = None if ckpt_sd is None else _to_finite(ckpt_sd, "ckpt_sd", non_negative=True)
     registry = dict(METRIC_ROLES if roles is None else roles)
     formatted: dict[str, dict[str, Any]] = {}
     for name, entry in metrics.items():
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"Metric entry for {name!r} must be a mapping, got {type(entry).__name__}")
         role = metric_role(name, roles=registry)
         raw_val, raw_se = entry.get("value"), entry.get("se")
         raw_sd = entry.get("ckpt_sd", top_ckpt_sd)
@@ -94,19 +94,16 @@ def format_eval_summary(
         display = f"{val:.4f} ± {se_val:.4f}" if (val is not None and se_val is not None) else None
         formatted[name] = {"role": role, "value": val, "se": se_val, "ckpt_sd": sd_val, "formatted": display}
     return {
-        "schema": "ensomi.rhythm_v2.eval_contract.v1",
-        "primary_axis": PRIMARY_EVAL_AXIS,
-        "noise_floor_z": NOISE_FLOOR_Z,
-        "ckpt_sd": top_ckpt_sd,
-        "metric_roles": registry,
-        "metrics": formatted,
+        "schema": "ensomi.rhythm_v2.eval_contract.v1", "primary_axis": PRIMARY_EVAL_AXIS,
+        "noise_floor_z": NOISE_FLOOR_Z, "ckpt_sd": top_ckpt_sd,
+        "metric_roles": registry, "metrics": formatted,
     }
 
 
 def build_holdout_eval_contract(
-    holdout_tracks: dict[str, Any],
+    holdout_tracks: Mapping[str, Any],
     *,
-    hitl_metrics: dict[str, dict[str, float | None]] | None = None,
+    hitl_metrics: Mapping[str, Mapping[str, float | None]] | None = None,
     ckpt_sd: float | None = None,
 ) -> dict[str, Any]:
     """Attach the HITL primary-axis contract and noise-floor envelope to a Gate 4 report."""
