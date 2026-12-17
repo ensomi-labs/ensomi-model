@@ -38,24 +38,24 @@ FEATURE_NAMES: tuple[str, ...] = (
     "soft_intent",
 )
 
-# Frozen 16-feature non-negative weights (w >= 0, beta* = 10.0, lam* = 0.001) fitted via 10-track LOTO-CV on Train-10 only.
+# Frozen 2-stage orthogonal Train-10 LOTO-CV weights (Stage-1 active b*=20,l*=1e-2; Stage-2 regime l_brk*=0.1).
 DEFAULT_L1_EBM_WEIGHTS: tuple[float, ...] = (
-    3.405090,  # 0: pois_aff
-    4.625285,  # 1: pois_rew_pa
+    0.0,       # 0: pois_aff (decoupled to Stage-2 L3PhysObjective L2 anti-confetti)
+    3.656400,  # 1: pois_rew_pa
     0.0,       # 2: pois_rew_ah
     0.0,       # 3: pois_rew_as
     0.0,       # 4: pois_rew_tf
     0.0,       # 5: roll_400
-    0.868378,  # 6: beat_quality
-    0.231780,  # 7: break_act
-    2.040660,  # 8: pulse_quiet
-    0.012579,  # 9: kinematics
+    2.557659,  # 6: beat_quality
+    1.802768,  # 7: break_act
+    1.564425,  # 8: pulse_quiet
+    0.0,       # 9: kinematics
     0.0,       # 10: phys
-    2.171761,  # 11: mdl_l1
-    0.061240,  # 12: bar_ssm_dom
-    2.135448,  # 13: bar_ssm_subharm
+    1.147160,  # 11: mdl_l1
+    3.202852,  # 12: bar_ssm_dom
+    1.346772,  # 13: bar_ssm_subharm
     0.0,       # 14: mdl_l2
-    0.394157,  # 15: soft_intent
+    1.069474,  # 15: soft_intent
 )
 
 _CONDITIONAL_L2_COUPLING: float = 1.0 / 1000.0

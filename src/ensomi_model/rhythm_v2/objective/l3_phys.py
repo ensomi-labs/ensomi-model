@@ -402,16 +402,16 @@ def _eval_single_period_bar_ssm(
     return -_SSM_BAR_WEIGHT * max(0.0, best_dom + meter_bonus), sub_pen
 
 
-def _score_bar_ssm_terms(doc: RhythmGrammarDocument, cache: ScopeAcousticCache, beats_in: list[RenderedBeat]) -> tuple[float, float]:
-    """Meter-general {2..7}P multi-bar SSM reward + sub-harmonic penalty (smooth quartile evaluation when `period_cv > 0.15`)."""
+def _score_bar_ssm_terms(doc: RhythmGrammarDocument, phi: PhiEvidence, cache: ScopeAcousticCache, beats_in: list[RenderedBeat]) -> tuple[float, float]:
+    """Meter-general {2..7}P multi-bar SSM reward + sub-harmonic penalty (activity-gated; quartile smooth when `cv > 0.15`)."""
     if not beats_in:
         return 0.0, 0.0
     by_ep: dict[str, list[float]] = {}
     for b in beats_in:
         by_ep.setdefault(b.epochId, []).append(b.atUs * 1e-6)
     ssm_lags, ssm_c, ons_ac, fps_200 = cache.ssm_lags, cache.ssm_contrast, cache.ons_ac, cache.fps_200
-    total_beats = float(max(1, len(beats_in)))
-    total_dom = total_sub = 0.0
+    t_all_200, p_act = phi.times_200, phi.pulse_active
+    total_beats, total_dom, total_sub = float(max(1, len(beats_in))), 0.0, 0.0
 
     for eid, ts in by_ep.items():
         if len(ts) < 3:
@@ -419,7 +419,8 @@ def _score_bar_ssm_terms(doc: RhythmGrammarDocument, cache: ScopeAcousticCache, 
         ps = np.diff(np.asarray(ts, dtype=np.float64))
         med_p = float(np.median(ps))
         cv = float(np.std(ps)) / max(med_p, _SAFE_FLOOR)
-        frac_w = float(len(ts)) / total_beats
+        i0, i1 = int(np.searchsorted(t_all_200, ts[0], side="left")), int(np.searchsorted(t_all_200, ts[-1], side="right"))
+        ep_w = (float(len(ts)) / total_beats) * (float(np.mean(p_act[i0:i1])) if i1 > i0 else 0.0)
         gauge = doc.l0Gauges.get(eid)
         explicit_m = int(gauge.meter.numerator) if (gauge is not None and gauge.meter is not None) else None
         cand_ms = (explicit_m,) if (explicit_m is not None and 2 <= explicit_m <= 12) else (2, 3, 4, 5, 6, 7)
@@ -431,10 +432,9 @@ def _score_bar_ssm_terms(doc: RhythmGrammarDocument, cache: ScopeAcousticCache, 
                 for qp in np.quantile(ps, (_SUB_SIGMA_DT_RATIO, 0.5, 3.0 * _SUB_SIGMA_DT_RATIO))
             ]
             cv_damp = 1.0 / (1.0 + 1.5 * (cv - _SSM_MAX_PERIOD_CV))
-            e_dom = cv_damp * float(np.mean([qt[0] for qt in q_terms]))
-            e_sub = cv_damp * float(np.mean([qt[1] for qt in q_terms]))
-        total_dom += frac_w * e_dom
-        total_sub += frac_w * e_sub
+            e_dom, e_sub = cv_damp * float(np.mean([qt[0] for qt in q_terms])), cv_damp * float(np.mean([qt[1] for qt in q_terms]))
+        total_dom += ep_w * e_dom
+        total_sub += ep_w * e_sub
     return total_dom, total_sub
 
 
@@ -547,7 +547,7 @@ def _evaluate_l3_feature_vector(
     if l1_terms is None:
         e_beat_q, e_break_act, e_pulse_quiet = _score_beat_quality_and_regime_terms(doc, phi, cache, beats_in, lo_s, hi_s)
         e_kin, e_phys, e_mdl_l1 = _score_l1_kinematics_phys_mdl(doc, beats_in, lo_us, hi_us)
-        e_bar_dom, e_bar_sub = _score_bar_ssm_terms(doc, cache, beats_in)
+        e_bar_dom, e_bar_sub = _score_bar_ssm_terms(doc, phi, cache, beats_in)
         e_soft_base = _score_soft_intent_hits(rend, lo_us, hi_us, soft_hits_us)
         l1_terms = (e_beat_q, e_break_act, e_pulse_quiet, e_kin, e_phys, e_mdl_l1, e_bar_dom, e_bar_sub, e_soft_base)
         if len(_L1_TERM_CACHE) >= 16:
