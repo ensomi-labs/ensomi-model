@@ -8,7 +8,7 @@
  * - Deterministic structural checks (import DAG, LOC/knob/magic-float ratchets,
  *   config-laundering, dead contract heads, holdout literals, downstream FFT/STFT)
  *   live in Tier-1 (`tools/check_rhythm_v2_arch.py`).
- * - Fast diff linting keeps 4 atomic, repo-agnostic rules (15-35 lines each,
+ * - Fast diff linting keeps 5 atomic, repo-agnostic rules (15-35 lines each,
  *   single invariant, positive + falsifiable criteria, ZERO symbol exemptions).
  * - Project-wide patch-rot auditing lives in `alint.audit.config.ts` (`onTargetProject`).
  *
@@ -221,6 +221,23 @@ export const rhythmV2Plugin = definePlugin({
         '- Performs offset-marginalized acoustic onset pretraining loading strictly inside `neural_phi/chart_dataset.py` with zero inferred downbeats, variation claims, sound-class labels, or evaluation usage.',
       ],
     }),
+
+    'no-nominal-instrument-taxonomy': createAtomicSemanticRule({
+      id: 'rhythm-v2/no-nominal-instrument-taxonomy',
+      prompt: [
+        'Invariant: Sound attribution, priors, regime inference, and IR logic must treat all rhythm-contributing sounds strictly as anonymous, song-local open-vocabulary equivalence classes (`sound_id`) governed by acoustic/rhythmic distinction and HITL split/merge — never as first-class nominal instrument categories.',
+        '',
+        'Flag as a VIOLATION when code:',
+        '- Defines or consumes closed instrument/SoundFont enums, GM drum mappings, or fixed nominal sound lists (e.g. `KICK`, `SNARE`, `HIHAT`, `GUITAR`, `VOCAL`, `PIANO`) inside inference, prior, regime, or IR logic.',
+        '- Splits sound classes into privileged nominal subsets or special-case branches (e.g. `is_drum`, `drum_ids`, `is_vocal`, `is_guitar`, or dedicated `promote_solo_instrument_on_drum_dropout` rules) instead of applying uniform class-anonymous birth, activity/tacet, and periodicity laws to every `sound_id`.',
+        '- Keys priors, swing policies, or exclusion gates by nominal instrument labels (e.g. `SWING_PRIOR["hihat"]`, `if kind == "vocal": drop`) or branches downstream logic on hardcoded instrument string IDs.',
+        '',
+        'Treat as COMPLIANT (do NOT flag) when code:',
+        '- Uses continuous physical or signal descriptors (frequency bands such as `< 150 Hz` / `> 5 kHz`, transient flux, spectral flatness, sustain floor, occlusion/observability) uniformly across anonymous classes.',
+        '- Operates on open-vocabulary `sound_id` equivalence classes (`Split`/`Merge`, `Active`/`Tacet`, `Straight`/`Swung`, turnaround/fill zones) or purely structural metrical/layer roles unbound to specific instruments.',
+        '- Declares an optional user-facing display-only label field (`display_label`) that is never read by inference/scoring, or mentions concrete instruments solely as illustrative examples in comments/docstrings.',
+      ],
+    }),
   },
 })
 
@@ -242,6 +259,7 @@ export default defineConfig([
       'rhythm-v2/no-downstream-score-override': 'error',
       'rhythm-v2/no-layer-boundary-leak': 'error',
       'rhythm-v2/raw-music-and-gt-provenance': 'error',
+      'rhythm-v2/no-nominal-instrument-taxonomy': 'error',
     },
   },
 ])
