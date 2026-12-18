@@ -8,6 +8,15 @@ from __future__ import annotations
 from .curve import eval_hermite_deriv, eval_hermite_offset, exact_hermite_deriv_bounds, pchip_slopes, swing_warp
 from .invariants import check_invariants
 from .locks import lock_keep_span
+from .provenance import (
+    VALID_GT_AUTHOR_TYPES,
+    VALID_GT_VERIFICATION_STATUSES,
+    GTAuthorType,
+    GTProvenance,
+    GTVerificationStatus,
+    require_accepted_gt,
+    validate_gt_provenance,
+)
 from .render import render_grammar, render_grammar_smooth
 from .serialization import (
     ActiveKernelDoors,
@@ -62,6 +71,8 @@ __all__ = [
     "MAX_UNFOLDED_PERIOD_US",
     "MIN_UNFOLDED_PERIOD_US",
     "RHYTHM_GRAMMAR_IR_VERSION",
+    "VALID_GT_AUTHOR_TYPES",
+    "VALID_GT_VERIFICATION_STATUSES",
     "VALID_INTERPS",
     "VALID_JUNCTIONS",
     "VALID_LOCK_KINDS",
@@ -75,6 +86,9 @@ __all__ = [
     "CueSnapLock",
     "EpochBoundaryBridgeSpan",
     "FreePinLock",
+    "GTAuthorType",
+    "GTProvenance",
+    "GTVerificationStatus",
     "GroupingSpec",
     "IRValidationError",
     "L0EpochGauge",
@@ -106,8 +120,10 @@ __all__ = [
     "pchip_slopes",
     "render_grammar",
     "render_grammar_smooth",
+    "require_accepted_gt",
     "shift_ir",
     "swing_warp",
     "us_to_sample",
+    "validate_gt_provenance",
     "validate_ir",
 ]

@@ -8,7 +8,7 @@
  * - Deterministic structural checks (import DAG, LOC/knob/magic-float ratchets,
  *   config-laundering, dead contract heads, holdout literals, downstream FFT/STFT)
  *   live in Tier-1 (`tools/check_rhythm_v2_arch.py`).
- * - Fast diff linting keeps exactly 3 atomic, repo-agnostic rules (15-35 lines each,
+ * - Fast diff linting keeps 4 atomic, repo-agnostic rules (15-35 lines each,
  *   single invariant, positive + falsifiable criteria, ZERO symbol exemptions).
  * - Project-wide patch-rot auditing lives in `alint.audit.config.ts` (`onTargetProject`).
  *
@@ -204,6 +204,23 @@ export const rhythmV2Plugin = definePlugin({
         '- Models recurring epoch-level structural groove properties within the structural layer itself.',
       ],
     }),
+
+    'raw-music-and-gt-provenance': createAtomicSemanticRule({
+      id: 'rhythm-v2/raw-music-and-gt-provenance',
+      prompt: [
+        'Invariant: Musical rhythm modeling, priors, variation analysis, sound-class attribution, and evaluation must rely strictly on raw music audio and provenance-verified human-accepted ground truth — never on game-chart proxies, unverified/rejected GT drafts, or hardcoded permanent listening-impossibility bans.',
+        '',
+        'Flag as a VIOLATION when code:',
+        '- Parses or consumes game-chart files or gameplay mapper objects (e.g. `.osu`, `osu!mania`, `osu!taiko`, `osu!std`, `[HitObjects]`, `[TimingPoints]`, mapper column/color/pattern heuristics) as evidence, labels, priors, variation primitives, sound-class attribution, or evaluation references (outside the isolated acoustic offset-marginalized pretraining loader `neural_phi/chart_dataset.py`, which also violates this rule if extended to infer downbeats, variations, sound classes, or evaluation scores).',
+        '- Admits, promotes, or scores `"unverified_agent_draft"` or `"human_rejected"` ground-truth records as accepted training/evaluation GT, passes `allow_unverified=True` into production evaluation/training gates, fabricates `"human_accepted"` status without a real `human_audit_ref`, or skips calling `require_accepted_gt` when reading `GTProvenance` payloads.',
+        '- Hardcodes observed model listening/auditory failures as permanent capability bans or impossibility rules in code rather than setup-conditioned human-audit checks.',
+        '',
+        'Treat as COMPLIANT (do NOT flag) when code:',
+        '- Defines or validates the `GTProvenance` schema, `validate_gt_provenance`, and `require_accepted_gt(..., allow_unverified: bool = False)` gates (defaulting `allow_unverified` to `False` and always rejecting `"human_rejected"`).',
+        '- Discovers or caches split-verified `rhythm-gt-batch-*` / `.ensomi-tempo` audio+rendered fixtures gated by `assert_not_holdout` / `verify_neural_train_split` without admitting `unverified_agent_draft` or `human_rejected` records, or operates on raw audio features, rhythm-grammar IR structures, and in-memory metric summaries.',
+        '- Performs offset-marginalized acoustic onset pretraining loading strictly inside `neural_phi/chart_dataset.py` with zero inferred downbeats, variation claims, sound-class labels, or evaluation usage.',
+      ],
+    }),
   },
 })
 
@@ -224,6 +241,7 @@ export default defineConfig([
       'rhythm-v2/no-benchmark-overfit': 'error',
       'rhythm-v2/no-downstream-score-override': 'error',
       'rhythm-v2/no-layer-boundary-leak': 'error',
+      'rhythm-v2/raw-music-and-gt-provenance': 'error',
     },
   },
 ])

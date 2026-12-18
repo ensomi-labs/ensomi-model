@@ -14,6 +14,8 @@ Enforces strictly structural / agent-drift boundaries (zero external dependencie
 7. Single-use config-laundering detector ([config-laundering], [stale-legacy-debt]).
 8. Dead PhiEvidence contract-head reachability gate ([dead-contract-head]).
 9. Deterministic downstream FFT/STFT ban outside grounding/ and neural_phi/ ([downstream-fft]).
+10. Game-chart proxy ban outside neural_phi/chart_dataset.py pretraining seam ([game-chart-proxy]).
+11. Machine-readable GT provenance schema & gate integrity check ([gt-provenance-integrity]).
 """
 
 from __future__ import annotations
@@ -110,6 +112,34 @@ ALLOWED_EXTERNAL_IMPORTS: dict[str, frozenset[str]] = {
 HOLDOUT_LITERAL_RE = re.compile(
     r"(?<![a-z0-9])(b01|b02|botanica_returning|take_rishu|1701849|2042835|1975141971)(?![a-z0-9])",
     re.IGNORECASE,
+)
+
+ALLOWED_CHART_PRETRAIN_SEAM = "neural_phi/chart_dataset.py"
+ALLOWED_CHART_SEAM_IMPORTERS: frozenset[str] = frozenset(
+    {"neural_phi/chart_dataset.py", "neural_phi/train.py"}
+)
+GAME_CHART_PROXY_RE = re.compile(
+    r"(?:\.osu(?:z)?\b|\bosu!\s*(?:taiko|mania|std|standard)?"
+    r"|\bosu[-_](?:taiko|mania|std|standard|paths?|files?|notes?|hits?|charts?)\b"
+    r"|\bstd[-_]taiko\b|\b(?:taiko|mania)[-_](?:chart|hits?|notes?|objects?)\b"
+    r"|\bparse_osu\w*|\bHitObjects\b|\bTimingPoints\b)",
+    re.IGNORECASE,
+)
+
+REQUIRED_GT_PROVENANCE_FIELDS: tuple[str, ...] = (
+    "ir_version",
+    "author_type",
+    "author_model",
+    "listen_skill_version",
+    "verification_status",
+    "human_audit_ref",
+    "source_audio_sha256",
+    "notes",
+)
+REQUIRED_GT_PROVENANCE_EXPORTS: tuple[str, ...] = (
+    "GTProvenance",
+    "require_accepted_gt",
+    "validate_gt_provenance",
 )
 
 BRANCH_AST_TYPES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.Match)
@@ -382,6 +412,218 @@ def check_holdout_isolation(file_path: Path, pkg_dir: Path, rel_path: str, tree:
                         ),
                     )
                 )
+    return violations
+
+
+def _module_docstring_id(tree: ast.AST) -> int | None:
+    if isinstance(tree, ast.Module) and tree.body:
+        first = tree.body[0]
+        if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+            return id(first.value)
+    return None
+
+
+def check_game_chart_isolation(file_path: Path, pkg_dir: Path, rel_path: str, tree: ast.AST) -> list[ArchViolation]:
+    """Ban .osu / osu!taiko / osu!mania game-chart proxies outside neural_phi/chart_dataset.py."""
+    rel_posix = file_path.relative_to(pkg_dir).as_posix()
+    is_pkg_init = file_path.name == "__init__.py"
+    parts_no_ext = list(file_path.relative_to(pkg_dir).with_suffix("").parts)
+    if is_pkg_init:
+        parts_no_ext = parts_no_ext[:-1]
+    module_parts = ["ensomi_model", "rhythm_v2", *parts_no_ext]
+
+    violations: list[ArchViolation] = []
+    if rel_posix not in ALLOWED_CHART_SEAM_IMPORTERS:
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                for target in _resolve_import_targets(node, module_parts, is_pkg_init):
+                    if "chart_dataset" in target.split("."):
+                        violations.append(
+                            ArchViolation(
+                                path=rel_path,
+                                line=node.lineno,
+                                rule="game-chart-proxy",
+                                message=(
+                                    f"Forbidden chart_dataset import '{target}' outside "
+                                    f"{sorted(ALLOWED_CHART_SEAM_IMPORTERS)}"
+                                ),
+                            )
+                        )
+
+    if rel_posix == ALLOWED_CHART_PRETRAIN_SEAM:
+        return violations
+
+    exempt_doc_id = _module_docstring_id(tree) if rel_posix in ALLOWED_CHART_SEAM_IMPORTERS else None
+    for node in ast.walk(tree):
+        candidates: list[tuple[str, int]] = []
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) != exempt_doc_id:
+            candidates.append((node.value, node.lineno))
+        elif isinstance(node, ast.Name):
+            candidates.append((node.id, node.lineno))
+        elif isinstance(node, ast.Attribute):
+            candidates.append((node.attr, node.lineno))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            candidates.append((node.name, node.lineno))
+        elif isinstance(node, ast.arg):
+            candidates.append((node.arg, node.lineno))
+
+        for text, lineno in candidates:
+            match = GAME_CHART_PROXY_RE.search(text)
+            if match is not None:
+                violations.append(
+                    ArchViolation(
+                        path=rel_path,
+                        line=lineno,
+                        rule="game-chart-proxy",
+                        message=(
+                            f"Forbidden game-chart proxy reference {match.group(0)!r} in '{rel_posix}' "
+                            f"(allowed only in legacy pretraining seam '{ALLOWED_CHART_PRETRAIN_SEAM}')"
+                        ),
+                    )
+                )
+    return violations
+
+
+def _is_frozen_dataclass(cls_node: ast.ClassDef) -> bool:
+    for dec in cls_node.decorator_list:
+        if isinstance(dec, ast.Call) and _is_dataclass_decorator(dec.func):
+            for kw in dec.keywords:
+                if kw.arg == "frozen" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                    return True
+    return False
+
+
+def _check_gt_provenance_integrity(
+    modules: list[_ParsedModule],
+    pkg_dir: Path,
+    base_root: Path,
+    *,
+    require_module_present: bool = True,
+) -> list[ArchViolation]:
+    """Verify ir/provenance.py schema fields, acceptance gate defaults, and ir/__init__.py exports."""
+    by_posix = {m.rel_to_pkg_posix: m for m in modules}
+    prov_expected = pkg_dir / "ir" / "provenance.py"
+    prov_rel = prov_expected.relative_to(base_root).as_posix() if prov_expected.is_relative_to(base_root) else str(prov_expected)
+    prov_mod = by_posix.get("ir/provenance.py")
+    if prov_mod is None:
+        if not require_module_present and "ir/types.py" not in by_posix:
+            return []
+        return [
+            ArchViolation(
+                path=prov_rel,
+                line=1,
+                rule="gt-provenance-integrity",
+                message="Missing required GT provenance schema module 'ir/provenance.py'",
+            )
+        ]
+
+    violations: list[ArchViolation] = []
+    gt_cls: ast.ClassDef | None = None
+    top_funcs: dict[str, ast.FunctionDef] = {}
+    if isinstance(prov_mod.tree, ast.Module):
+        for stmt in prov_mod.tree.body:
+            if isinstance(stmt, ast.ClassDef) and stmt.name == "GTProvenance":
+                gt_cls = stmt
+            elif isinstance(stmt, ast.FunctionDef):
+                top_funcs[stmt.name] = stmt
+
+    if gt_cls is None:
+        violations.append(
+            ArchViolation(
+                path=prov_mod.rel_path,
+                line=1,
+                rule="gt-provenance-integrity",
+                message="ir/provenance.py must define class 'GTProvenance'",
+            )
+        )
+    else:
+        if not _is_frozen_dataclass(gt_cls):
+            violations.append(
+                ArchViolation(
+                    path=prov_mod.rel_path,
+                    line=gt_cls.lineno,
+                    rule="gt-provenance-integrity",
+                    message="GTProvenance must be decorated with @dataclass(frozen=True)",
+                )
+            )
+        cls_fields: set[str] = set()
+        cls_methods: set[str] = set()
+        for stmt in gt_cls.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                cls_fields.add(stmt.target.id)
+            elif isinstance(stmt, ast.FunctionDef):
+                cls_methods.add(stmt.name)
+        missing_fields = [f for f in REQUIRED_GT_PROVENANCE_FIELDS if f not in cls_fields]
+        if missing_fields:
+            violations.append(
+                ArchViolation(
+                    path=prov_mod.rel_path,
+                    line=gt_cls.lineno,
+                    rule="gt-provenance-integrity",
+                    message=f"GTProvenance missing required schema field(s): {', '.join(missing_fields)}",
+                )
+            )
+        for req_method in ("to_dict", "from_dict"):
+            if req_method not in cls_methods:
+                violations.append(
+                    ArchViolation(
+                        path=prov_mod.rel_path,
+                        line=gt_cls.lineno,
+                        rule="gt-provenance-integrity",
+                        message=f"GTProvenance missing required method '{req_method}'",
+                    )
+                )
+
+    if "validate_gt_provenance" not in top_funcs:
+        violations.append(
+            ArchViolation(
+                path=prov_mod.rel_path,
+                line=1,
+                rule="gt-provenance-integrity",
+                message="ir/provenance.py must define 'validate_gt_provenance(prov)'",
+            )
+        )
+
+    gate_fn = top_funcs.get("require_accepted_gt")
+    if gate_fn is None:
+        violations.append(
+            ArchViolation(
+                path=prov_mod.rel_path,
+                line=1,
+                rule="gt-provenance-integrity",
+                message="ir/provenance.py must define 'require_accepted_gt(prov, *, allow_unverified=False)'",
+            )
+        )
+    else:
+        kw_defaults = dict(zip([a.arg for a in gate_fn.args.kwonlyargs], gate_fn.args.kw_defaults))
+        allow_def = kw_defaults.get("allow_unverified")
+        if not (isinstance(allow_def, ast.Constant) and allow_def.value is False):
+            violations.append(
+                ArchViolation(
+                    path=prov_mod.rel_path,
+                    line=gate_fn.lineno,
+                    rule="gt-provenance-integrity",
+                    message="require_accepted_gt must define keyword-only 'allow_unverified: bool = False'",
+                )
+            )
+
+    ir_init = by_posix.get("ir/__init__.py")
+    if ir_init is not None and isinstance(ir_init.tree, ast.Module):
+        imported_names: set[str] = set()
+        for stmt in ir_init.tree.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.module == "provenance":
+                imported_names.update(alias.asname or alias.name for alias in stmt.names)
+        missing_exports = [name for name in REQUIRED_GT_PROVENANCE_EXPORTS if name not in imported_names]
+        if missing_exports:
+            violations.append(
+                ArchViolation(
+                    path=ir_init.rel_path,
+                    line=1,
+                    rule="gt-provenance-integrity",
+                    message=f"ir/__init__.py must re-export {', '.join(missing_exports)} from .provenance",
+                )
+            )
+
     return violations
 
 
@@ -891,6 +1133,7 @@ def analyze_rhythm_v2_tree(
         violations.extend(check_bloat_and_complexity(rel_path, lines, tree))
         violations.extend(check_imports_dag(py_file, pkg_dir, rel_path, tree))
         violations.extend(check_holdout_isolation(py_file, pkg_dir, rel_path, tree))
+        violations.extend(check_game_chart_isolation(py_file, pkg_dir, rel_path, tree))
         rel_to_pkg = py_file.relative_to(pkg_dir)
         modules.append(
             _ParsedModule(
@@ -912,6 +1155,14 @@ def analyze_rhythm_v2_tree(
 
     metrics = _compute_metrics(modules)
     resolved_budget = _resolve_budget_path(pkg_dir, tools_dir, budget_path)
+    violations.extend(
+        _check_gt_provenance_integrity(
+            modules,
+            pkg_dir,
+            base_root,
+            require_module_present=(resolved_budget is not None),
+        )
+    )
     budget = json.loads(resolved_budget.read_text(encoding="utf-8")) if resolved_budget is not None else None
     budget_rel = (
         resolved_budget.relative_to(base_root).as_posix()

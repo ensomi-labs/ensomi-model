@@ -33,6 +33,36 @@ def _make_minimal_pkg(tmp_path: Path) -> tuple[Path, Path]:
         (pkg / sub).mkdir(parents=True)
         (pkg / sub / "__init__.py").write_text(SPDX_HEADER, encoding="utf-8")
     tools.mkdir(parents=True)
+    (pkg / "ir" / "provenance.py").write_text(
+        SPDX_HEADER
+        + "from dataclasses import dataclass\n\n"
+        + "@dataclass(frozen=True)\n"
+        + "class GTProvenance:\n"
+        + "    ir_version: str\n"
+        + "    author_type: str\n"
+        + "    author_model: str | None = None\n"
+        + "    listen_skill_version: str = ''\n"
+        + "    verification_status: str = ''\n"
+        + "    human_audit_ref: str | None = None\n"
+        + "    source_audio_sha256: str | None = None\n"
+        + "    notes: str | None = None\n"
+        + "    def to_dict(self) -> dict[str, str | None]:\n"
+        + "        return {}\n"
+        + "    @classmethod\n"
+        + "    def from_dict(cls, data: dict[str, str | None]) -> 'GTProvenance':\n"
+        + "        return cls('', '')\n\n"
+        + "def validate_gt_provenance(prov: GTProvenance) -> None:\n"
+        + "    return None\n\n"
+        + "def require_accepted_gt(prov: GTProvenance, *, allow_unverified: bool = False) -> None:\n"
+        + "    return None\n",
+        encoding="utf-8",
+    )
+    (pkg / "ir" / "__init__.py").write_text(
+        SPDX_HEADER
+        + "from .provenance import GTProvenance, require_accepted_gt, validate_gt_provenance\n"
+        + "__all__ = ['GTProvenance', 'require_accepted_gt', 'validate_gt_provenance']\n",
+        encoding="utf-8",
+    )
     (pkg / "__init__.py").write_text(SPDX_HEADER, encoding="utf-8")
     (pkg / "contracts.py").write_text(
         SPDX_HEADER
@@ -234,3 +264,53 @@ def test_hardened_ast_checks_synth_scope_fft_aliases_and_replace_overrides(tmp_p
     assert any("import:numpy.fft" in v.message for v in fft_viols)
     assert any("'rfft2'" in v.message for v in fft_viols)
     assert any("'hfft'" in v.message for v in fft_viols)
+
+
+def test_game_chart_proxy_and_gt_provenance_integrity_gates(tmp_path: Path) -> None:
+    checker = _load_checker()
+    pkg, tools = _make_minimal_pkg(tmp_path)
+
+    # Allowed legacy pretraining seam neural_phi/chart_dataset.py + benign word 'closure' must pass.
+    (pkg / "neural_phi" / "chart_dataset.py").write_text(
+        SPDX_HEADER + "def parse_osu_note_heads(osu_paths):\n    return '*.osu'\n",
+        encoding="utf-8",
+    )
+    (pkg / "ir" / "benign.py").write_text(
+        SPDX_HEADER + "CLOSURE_NOTE = 'exact cubic closure without game proxies'\n",
+        encoding="utf-8",
+    )
+    budget_path = _write_tight_budget(checker, pkg, tools, tmp_path)
+    assert checker.lint_rhythm_v2_tree(pkg, tools, tmp_path, budget_path=budget_path) == []
+
+    # 1. Game-chart proxy leak in solver/ (.osu, osu!taiko, osu!mania, [HitObjects]) and forbidden chart_dataset import.
+    (pkg / "solver" / "osu_leak.py").write_text(
+        SPDX_HEADER
+        + "def load_proxy():\n"
+        + "    return ('track.osu', 'osu!taiko', 'osu!mania', '[HitObjects]')\n",
+        encoding="utf-8",
+    )
+    (pkg / "neural_phi" / "bad_chart_consumer.py").write_text(
+        SPDX_HEADER + "from .chart_dataset import parse_osu_note_heads\n",
+        encoding="utf-8",
+    )
+
+    # 2. Weakening require_accepted_gt(allow_unverified=True) and dropping ir/__init__.py export.
+    prov_src = (pkg / "ir" / "provenance.py").read_text(encoding="utf-8")
+    (pkg / "ir" / "provenance.py").write_text(
+        prov_src.replace("allow_unverified: bool = False", "allow_unverified: bool = True"),
+        encoding="utf-8",
+    )
+    (pkg / "ir" / "__init__.py").write_text(SPDX_HEADER, encoding="utf-8")
+
+    viols = checker.lint_rhythm_v2_tree(pkg, tools, tmp_path)
+    chart_viols = [v for v in viols if v.rule == "game-chart-proxy"]
+    prov_viols = [v for v in viols if v.rule == "gt-provenance-integrity"]
+    assert len(chart_viols) == 5
+    assert not any("benign.py" in v.path or v.path.endswith("chart_dataset.py") for v in chart_viols)
+    assert any("allow_unverified: bool = False" in v.message for v in prov_viols)
+    assert any("ir/__init__.py must re-export" in v.message for v in prov_viols)
+
+    # 3. Deleting ir/provenance.py must also trigger gt-provenance-integrity.
+    (pkg / "ir" / "provenance.py").unlink()
+    viols_missing = checker.lint_rhythm_v2_tree(pkg, tools, tmp_path, budget_path=budget_path)
+    assert any(v.rule == "gt-provenance-integrity" and "Missing required" in v.message for v in viols_missing)
