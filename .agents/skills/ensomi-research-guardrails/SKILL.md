@@ -42,3 +42,5 @@ Before any run or deciding comparison, fill these 7 fields (in the note artifact
 ## Delegating to Fresh Workers
 
 Point fresh workers to the **exact path** of this skill (`<workspace>/ensomi-model/.agents/skills/ensomi-research-guardrails/SKILL.md` or repo-local `.agent/skills/ensomi-research-guardrails/SKILL.md`) plus the exact Tier-0 gate commands (`python3 tools/check_rhythm_v2_arch.py`, `pytest`, `pnpm alint:diff`); never assume inheritance from parent context.
+
+- **Audio listening sharding:** High-quality audio clips consume context tokens rapidly; cap listening workers to small batches (`≤4` WAVs per fresh-context worker, `1` WAV/turn), shard multi-passage listening across parallel fresh Neon workers, and run downstream synthesis or experiments in a separate zero-audio-token worker.
