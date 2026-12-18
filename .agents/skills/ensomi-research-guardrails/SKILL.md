@@ -19,6 +19,7 @@ Apply every guardrail whose trigger holds; record how it was applied in the plan
 8. **Claim only what the comparison carries.** Match rows/samples, give every ratio its denominator, state the strongest alternative explanation, and separate *input used*, *proxy improved*, and *human outcome improved*.
 9. **Keep an active kill rule.** Never drop mid-run diagnostics or kill checks to save wall-clock; keep at least one triggerable early warning with a reference scale.
 10. **Break cross-module invariants.** Test any "by construction" claim or shared coordinate/constant on a fixture that can break it (multi-segment, fractional boundary, non-integer tempo, end-of-song). Prefer absolute invariants over parity/A-B checks.
+11. **Raw music only (no game-chart proxies).** Music-understanding, rhythm, variation, prior, and stem-attribution research—including corpus analysis, IR design grounds, empirical priors, and evaluation—MUST rely solely on raw music audio and human ear-verified musical ground truth on real audio. NEVER use game-chart files (e.g., `.osu` Mania/Taiko/Std hit objects or mapper patterning) as data or evidence for musical rhythm structure, variation primitives, or source attribution.
 
 ## Pre-Flight Experiment Spec
 
