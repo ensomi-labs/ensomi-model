@@ -8,7 +8,7 @@
  * - Deterministic structural checks (import DAG, LOC/knob/magic-float ratchets,
  *   config-laundering, dead contract heads, holdout literals, downstream FFT/STFT)
  *   live in Tier-1 (`tools/check_rhythm_v2_arch.py`).
- * - Fast diff linting keeps 5 atomic, repo-agnostic rules (15-35 lines each,
+ * - Fast diff linting keeps 6 atomic, repo-agnostic rules (15-35 lines each,
  *   single invariant, positive + falsifiable criteria, ZERO symbol exemptions).
  * - Project-wide patch-rot auditing lives in `alint.audit.config.ts` (`onTargetProject`).
  *
@@ -238,6 +238,23 @@ export const rhythmV2Plugin = definePlugin({
         '- Declares an optional user-facing display-only label field (`display_label`) that is never read by inference/scoring, or mentions concrete instruments solely as illustrative examples in comments/docstrings.',
       ],
     }),
+
+    'no-silent-seam-or-dead-fallback': createAtomicSemanticRule({
+      id: 'rhythm-v2/no-silent-seam-or-dead-fallback',
+      prompt: [
+        'Invariant: Cross-boundary command/transaction/journal action dispatchers and fallback-anchor likelihood paths must fail fast on unknown action or payload fields and preserve calibrated fallbacks — never silently swallow unrecognized commands/transactions as `None`/no-ops or apply unconditional hard-death penalties to structural fallback anchors.',
+        '',
+        'Flag as a VIOLATION when code:',
+        '- Dispatches a wire, IPC, HTTP, or journal command/transaction action discriminator (e.g. `tx.get("gesture") or ""`, `request.get("op")`, or an action `if/elif` chain without an `else` raise) and silently returns `None`, no-ops, or appends/persists an unvalidated command payload when the action is missing or unrecognized instead of raising an explicit validation error (`ValueError`, `KeyError`, `TypeError`, or HTTP 400 error DTO).',
+        '- Accepts an unvalidated catch-all command/transaction dict across an interactive, RPC, or IPC boundary while silently dropping unknown or misspelled keys without schema validation.',
+        '- Unconditionally assigns a hard-death constant penalty (e.g. `if not is_peak: llr = -6.5` or `np.where(is_peak, score, -6.5)`) to structural/metrical fallback candidates so fallback anchors are killed regardless of acoustic or contextual evidence.',
+        '',
+        'Treat as COMPLIANT (do NOT flag) when code:',
+        '- Validates wire/IPC/journal command actions against an explicit allowlist and raises `ValueError` / `KeyError` / `TypeError` (or returns an explicit error DTO) on missing, unknown, or malformed action/payload fields.',
+        '- Uses `.get(...)` with documented defaults for legitimate optional metadata/IR fields (e.g. optional `display_label`, `notes`, `scope`), normalizes polymorphic already-typed internal IR projections/deserializers (e.g. `from_dict` or int-vs-dict timestamp entries), routes an optional qualifier into a non-dropping default soft/baseline path rather than swallowing it as a no-op, or returns `None` for genuine "not found" lookups (cache miss, empty search/query result, absent index).',
+        '- Scores fallback candidates with continuous penalties calibrated by acoustic observability/evidence, or uses `-inf`/`-1e9` masking strictly for out-of-bounds domain masks, explicit hard user locks, or argmax validity masks.',
+      ],
+    }),
   },
 })
 
@@ -260,6 +277,7 @@ export default defineConfig([
       'rhythm-v2/no-layer-boundary-leak': 'error',
       'rhythm-v2/raw-music-and-gt-provenance': 'error',
       'rhythm-v2/no-nominal-instrument-taxonomy': 'error',
+      'rhythm-v2/no-silent-seam-or-dead-fallback': 'error',
     },
   },
 ])

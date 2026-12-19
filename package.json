@@ -6,7 +6,8 @@
   "scripts": {
     "alint": "alint",
     "alint:diff": "bash tools/run_alint_diff.sh",
-    "alint:audit": "alint --config alint.audit.config.ts --no-cache src/ensomi_model/rhythm_v2"
+    "alint:audit": "alint --config alint.audit.config.ts --no-cache src/ensomi_model/rhythm_v2",
+    "alint:bench": "alint --config alint.bench.config.ts"
   },
   "devDependencies": {
     "@alint-js/cli": "0.9.1",
