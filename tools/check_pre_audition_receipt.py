@@ -20,6 +20,8 @@ from typing import Any
 
 MAX_ONBEAT_FALSE_CONFUSER_RATE = 0.15
 MAX_RANDOM_NULL_EMERGENT_PASS_RATE = 0.05
+MAX_BACKGROUND_NULL_FPR = 0.05
+MAX_TURN0_ACTIVE_OCCUPANCY = 0.50
 MAX_STACKED_GE2_RATE = 0.35
 MIN_VISUAL_COLOR_DELTA_E = 0.16
 MAX_CLICK_4WAY_PEAK_DBFS = -0.5
@@ -60,6 +62,20 @@ def _req_rate_le(
     elif fval > limit:
         failures.append(f"[{check_id}] {key}={fval:.4f} > {limit:.4f}")
     return fval
+
+
+def _req_rate_le_waivable(
+    data: dict[str, Any], key: str, waiver_key: str, limit: float, check_id: str, failures: list[str]
+) -> None:
+    val = data.get(key)
+    reason = data.get(waiver_key)
+    has_waiver = isinstance(reason, str) and bool(reason.strip())
+    if key not in data or not _is_finite_num(val):
+        failures.append(f"[{check_id}] missing or non-numeric '{key}' (got {val!r})")
+    elif float(val) < 0.0 or float(val) > 1.0:
+        failures.append(f"[{check_id}] {key}={float(val):.4f} out of [0, 1] range")
+    elif float(val) > limit and not has_waiver:
+        failures.append(f"[{check_id}] {key}={float(val):.4f} > {limit:.4f} without non-empty '{waiver_key}'")
 
 
 def _iter_interactive_ops(raw_ops: Any, failures: list[str]) -> list[tuple[str, dict[str, Any]]]:
@@ -122,23 +138,11 @@ def validate_pre_audition_receipt(receipt: Any) -> list[str]:
             )
     _req_rate_le(receipt, "onbeat_false_confuser_rate", MAX_ONBEAT_FALSE_CONFUSER_RATE, "polarity.onbeat_false_confuser_rate", failures)
 
-    # 4. Calibrated Null Distribution & Clutter Ceiling
+    # 4. Calibrated Null Distribution, Rank-0 Clutter & Lesion Integrity
     _req_rate_le(receipt, "random_null_emergent_pass_rate", MAX_RANDOM_NULL_EMERGENT_PASS_RATE, "null.random_null_emergent_pass_rate", failures)
-
-    stack_val = receipt.get("stacked_ge2_rate")
-    reason = receipt.get("allow_high_stacking_reason")
-    has_stack_waiver = isinstance(reason, str) and bool(reason.strip())
-    if "stacked_ge2_rate" not in receipt or not _is_finite_num(stack_val):
-        failures.append(f"[null.stacked_ge2_rate] missing or non-numeric (got {stack_val!r})")
-    else:
-        fstack = float(stack_val)
-        if fstack < 0.0 or fstack > 1.0:
-            failures.append(f"[null.stacked_ge2_rate] stacked_ge2_rate={fstack:.4f} out of [0, 1] range")
-        elif fstack > MAX_STACKED_GE2_RATE and not has_stack_waiver:
-            failures.append(
-                f"[null.stacked_ge2_rate] stacked_ge2_rate={fstack:.4f} > {MAX_STACKED_GE2_RATE:.4f} "
-                "without non-empty 'allow_high_stacking_reason'"
-            )
+    _req_rate_le(receipt, "background_null_fpr", MAX_BACKGROUND_NULL_FPR, "null.background_null_fpr", failures)
+    _req_rate_le_waivable(receipt, "turn0_active_occupancy", "allow_high_occupancy_reason", MAX_TURN0_ACTIVE_OCCUPANCY, "null.turn0_active_occupancy", failures)
+    _req_rate_le_waivable(receipt, "stacked_ge2_rate", "allow_high_stacking_reason", MAX_STACKED_GE2_RATE, "null.stacked_ge2_rate", failures)
 
     comps = receipt.get("engine_components")
     if (
@@ -150,7 +154,16 @@ def validate_pre_audition_receipt(receipt: Any) -> list[str]:
         failures.append(f"[null.engine_components] missing or empty/invalid list[str] (got {comps!r})")
     _req_bool(receipt, "component_lesions_passed", True, "null.component_lesions_passed", failures)
 
-    # 5. Audition Visual & Psychoacoustic Clarity (when has_ui_audition == True)
+    # 5. Triggered Signal-Contract Stress Probes (when has_acoustic_frontend == True)
+    has_fe = receipt.get("has_acoustic_frontend")
+    if "has_acoustic_frontend" not in receipt or not isinstance(has_fe, bool):
+        failures.append(f"[signal.has_acoustic_frontend] missing or non-bool (got {has_fe!r})")
+    elif has_fe:
+        _req_bool(receipt, "causal_claims_impulse_verified", True, "signal.causal_claims_impulse_verified", failures)
+        _req_bool(receipt, "event_feature_bg_invariance_passed", True, "signal.event_feature_bg_invariance_passed", failures)
+        _req_bool(receipt, "polyphonic_mix_stress_passed", True, "signal.polyphonic_mix_stress_passed", failures)
+
+    # 6. Audition Visual & Psychoacoustic Clarity (when has_ui_audition == True)
     has_ui = receipt.get("has_ui_audition")
     if "has_ui_audition" not in receipt or not isinstance(has_ui, bool):
         failures.append(f"[audition.has_ui_audition] missing or non-bool (got {has_ui!r})")

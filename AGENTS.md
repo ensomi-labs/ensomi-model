@@ -8,7 +8,7 @@ Use `README.md` for project scope and released R2 refs. Inspect owning source an
 
 Run before committing or claiming `rhythm_v2` work passes:
 - Tier-1 AST & anti-Goodhart gates: `python3 tools/check_rhythm_v2_arch.py`
-- Fast semantic diff lint: `pnpm alint:diff`
+- Fast semantic diff lint: `pnpm alint:diff` (plus `pnpm alint:bench --no-cache` and `python3 tools/check_pre_audition_receipt.py <receipt.json>` before Layer-4 ear review)
 - Cross-file/subsystem semantic audit: `pnpm alint:audit`
 - Unit & gate tests: `PYTHONPATH=src /Users/l/ensomi/ensomi-model/.venv/bin/pytest tests/rhythm_v2/`
 - Workspace docs & skill sync: `~/ensomi/bin/check-workspace`

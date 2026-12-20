@@ -45,9 +45,15 @@ def _compliant_receipt() -> dict[str, Any]:
         "fallback_beat_survival_rate": 0.42,
         "onbeat_false_confuser_rate": 0.04,
         "random_null_emergent_pass_rate": 0.018,
+        "background_null_fpr": 0.02,
+        "turn0_active_occupancy": 0.24,
         "stacked_ge2_rate": 0.22,
         "engine_components": ["acoustic_channel", "structural_prior", "markov_regime", "emergent_birth"],
         "component_lesions_passed": True,
+        "has_acoustic_frontend": True,
+        "causal_claims_impulse_verified": True,
+        "event_feature_bg_invariance_passed": True,
+        "polyphonic_mix_stress_passed": True,
         "has_ui_audition": True,
         "visual_color_min_delta_e": 0.21,
         "state_overwrites_track_hue": False,
@@ -73,9 +79,12 @@ def _stage3a1_measured_receipt() -> dict[str, Any]:
         "fallback_beat_survival_rate": 0.0,  # 0/456 survived due to hardcoded -6.5
         "onbeat_false_confuser_rate": 0.44,  # 44% kick c_glide polarity inversion
         "random_null_emergent_pass_rate": 0.8382,  # 83.82% white-noise S5 pass rate (g=4 <= 0.075)
+        "background_null_fpr": 0.04,
+        "turn0_active_occupancy": 0.31,
         "stacked_ge2_rate": 0.53,  # 45-61% over-stacking without waiver
         "engine_components": ["acoustic_channel", "structural_prior", "markov_regime", "emergent_birth"],
         "component_lesions_passed": False,
+        "has_acoustic_frontend": False,
         "has_ui_audition": True,
         "visual_color_min_delta_e": 0.06,  # #56e39f / #c084fc hue collision
         "state_overwrites_track_hue": True,
@@ -128,6 +137,36 @@ def test_stage3a1_measured_witness_fails_on_all_defects(tmp_path: Path) -> None:
         assert check_id in res.stdout, f"Missing expected failure {check_id} in:\n{res.stdout}"
 
 
+def _killtest1b_paradigm_ac_witness() -> dict[str, Any]:
+    """Exact measured Kill-Test 1B (Paradigm A+C) defects that slipped past recall-only KT1/KT2."""
+    rec = _compliant_receipt()
+    rec.update(
+        {
+            "has_ui_audition": False,
+            "turn0_active_occupancy": 0.8212,  # 3,335 / 4,061 = 24.69 hits/s on 01 c01 (missing rank-0 beta_bg)
+            "background_null_fpr": 0.8212,  # rank-0 uncalibrated against background null
+            "has_acoustic_frontend": True,
+            "causal_claims_impulse_verified": False,  # symmetric FFT Gabor mask leaked 107-430 ms pre-ringing
+            "event_feature_bg_invariance_passed": False,  # z_timbre used static mix erb_db instead of ΔE_attack
+            "polyphonic_mix_stress_passed": False,  # mono autocorrelation hnr collapsed to 0.0 at SNR <= -2.7 dB
+        }
+    )
+    return rec
+
+
+def test_killtest1b_paradigm_ac_witness_fails_on_all_four_defects(tmp_path: Path) -> None:
+    res = _run_gate(tmp_path, _killtest1b_paradigm_ac_witness(), "killtest1b.json")
+    assert res.returncode == 1
+    for check_id in (
+        "[null.turn0_active_occupancy]",
+        "[null.background_null_fpr]",
+        "[signal.causal_claims_impulse_verified]",
+        "[signal.event_feature_bg_invariance_passed]",
+        "[signal.polyphonic_mix_stress_passed]",
+    ):
+        assert check_id in res.stdout, f"Missing expected Kill-Test 1B failure {check_id} in:\n{res.stdout}"
+
+
 @pytest.mark.parametrize(
     "missing_key",
     [
@@ -140,9 +179,15 @@ def test_stage3a1_measured_witness_fails_on_all_defects(tmp_path: Path) -> None:
         "fallback_beat_survival_rate",
         "onbeat_false_confuser_rate",
         "random_null_emergent_pass_rate",
+        "background_null_fpr",
+        "turn0_active_occupancy",
         "stacked_ge2_rate",
         "engine_components",
         "component_lesions_passed",
+        "has_acoustic_frontend",
+        "causal_claims_impulse_verified",
+        "event_feature_bg_invariance_passed",
+        "polyphonic_mix_stress_passed",
         "has_ui_audition",
         "visual_color_min_delta_e",
         "state_overwrites_track_hue",
@@ -178,12 +223,21 @@ def test_provenance_and_type_strictness(tmp_path: Path) -> None:
     assert "[provenance.osu_files_read]" in res_bool.stdout
 
 
-def test_high_stacking_waiver_and_non_ui_mode(tmp_path: Path) -> None:
+def test_high_stacking_occupancy_waivers_and_non_ui_non_frontend_mode(tmp_path: Path) -> None:
     rec = _compliant_receipt()
     rec["stacked_ge2_rate"] = 0.52
     rec["allow_high_stacking_reason"] = "polyphonic marching drum-corps multi-snare fixture"
+    rec["turn0_active_occupancy"] = 0.72
+    rec["allow_high_occupancy_reason"] = "continuous 32nd-note taiko drum-roll showcase"
     rec["fallback_beat_count"] = 0
     del rec["fallback_beat_survival_rate"]
+    rec["has_acoustic_frontend"] = False
+    for k in (
+        "causal_claims_impulse_verified",
+        "event_feature_bg_invariance_passed",
+        "polyphonic_mix_stress_passed",
+    ):
+        del rec[k]
     rec["has_ui_audition"] = False
     for k in (
         "visual_color_min_delta_e",
@@ -194,7 +248,7 @@ def test_high_stacking_waiver_and_non_ui_mode(tmp_path: Path) -> None:
         "user_placed_hits_audible",
     ):
         del rec[k]
-    res = _run_gate(tmp_path, rec, "non_ui_waived.json")
+    res = _run_gate(tmp_path, rec, "non_ui_non_fe_waived.json")
     assert res.returncode == 0, f"Expected exit 0:\n{res.stdout}\n{res.stderr}"
 
 
