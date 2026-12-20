@@ -29,8 +29,7 @@ Apply every guardrail whose trigger holds; record how it was applied in the plan
 **Novelty Reality Check:**
 1. *Not classic MIR:* reject `±70 ms` beat collars, closed-set ADT, waveform stems, and Turn-0-only pooled averages.
 2. *Backfire before gain:* name concrete DAW failure regimes before claiming upside.
-3. *S0-First:* observe real signal strata without models before setting hypotheses or thresholds (never assume song-global quantiles or pooled means).
-4. *Design Red-Team:* every new experiment design passes an independent fresh-context adversarial review before proposal lock or execution.
+3. *S0-First:* observe real signal strata without models before setting hypotheses or thresholds (never assume song-global quantiles or pooled means), then align the design directly with the human.
 
 Before proposing or running any new experiment or deciding comparison, fill these fields (label un-audited ideas explicitly as un-designed hypotheses; never piggyback a new scientific dimension as a casual extra column inside an existing probe):
 - **Anti-MIR Alignment & Backfire Regimes:** name which Ensomi layer is tested (P-center / unison allocation / non-rhythmic sink / cross-phrase equivalence / HITL finite-step convergence), which classic-MIR proxy is rejected, and `>= 2` concrete DAW backfire regimes (e.g., double-tracked L/R timing spread, ping-pong panning, verse-to-chorus FX/width shift, brickwall compression, co-centered vocal overlap) plus how stratification prevents pooled-mean cancellation.
@@ -42,7 +41,7 @@ Before proposing or running any new experiment or deciding comparison, fill thes
 - **Guards & Stop rule:** hard regression bounds, kill threshold, and compute/wall-clock cap.
 - **Scope & Deviations:** what remains untested; any mid-run deviation downgrades to exploratory.
 
-**S0-First & Design Red-Team:** For any new physical dimension, run model-free **S0 strata observation** first, and pass the resulting design through an **independent fresh-context Design Red-Team worker** (preferring a cross-perspective model such as `gpt-6.2-astra` when available, else `gemini-4-carbon` (`high`)) attacking MIR slippage, unmeasured DAW backfires, confounds, and unfalsifiable interpretations before locking or running the experiment.
+**S0-First & Direct Human Alignment:** For any new physical dimension, run model-free **S0 strata observation** first and align the resulting spec directly with the human—do **not** spawn a default extra Design Red-Team worker (only run an independent Red-Team when the human explicitly asks, since an extra agent round burns tokens/time without fixing a misframed initial direction).
 
 ## Lead Judgment & Blinded Evidence
 
@@ -51,6 +50,6 @@ Before proposing or running any new experiment or deciding comparison, fill thes
 
 ## Delegating to Fresh Workers
 
-Point fresh workers to the **exact path** of this skill (`<workspace>/ensomi-model/.agents/skills/ensomi-research-guardrails/SKILL.md` or repo-local `.agent/skills/ensomi-research-guardrails/SKILL.md`) plus the exact Tier-0 gate commands (`python3 tools/check_rhythm_v2_arch.py`, `python3 tools/check_pre_audition_receipt.py`, `pytest`, `pnpm alint:diff`, `pnpm alint:bench`); never assume inheritance from parent context. Include the 4-line **Novelty Reality Check** verbatim at the top of every research or experiment worker brief, and keep experimental design red-teaming in a separate fresh-context worker from the proposer.
+Point fresh workers to the **exact path** of this skill (`<workspace>/ensomi-model/.agents/skills/ensomi-research-guardrails/SKILL.md` or repo-local `.agent/skills/ensomi-research-guardrails/SKILL.md`) plus the exact Tier-0 gate commands (`python3 tools/check_rhythm_v2_arch.py`, `python3 tools/check_pre_audition_receipt.py`, `pytest`, `pnpm alint:diff`, `pnpm alint:bench`); never assume inheritance from parent context. Include the 3-line **Novelty Reality Check** verbatim at the top of every research or experiment worker brief.
 
 - **Audio listening sharding:** High-quality audio clips consume context tokens rapidly; cap listening workers to small batches (`≤4` WAVs per fresh-context worker, `1` WAV/turn), shard multi-passage listening across parallel fresh Neon workers, and run downstream synthesis or experiments in a separate zero-audio-token worker.
