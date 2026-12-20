@@ -162,6 +162,7 @@ def validate_pre_audition_receipt(receipt: Any) -> list[str]:
         _req_bool(receipt, "causal_claims_impulse_verified", True, "signal.causal_claims_impulse_verified", failures)
         _req_bool(receipt, "event_feature_bg_invariance_passed", True, "signal.event_feature_bg_invariance_passed", failures)
         _req_bool(receipt, "polyphonic_mix_stress_passed", True, "signal.polyphonic_mix_stress_passed", failures)
+        _req_bool(receipt, "stereo_pure_gain_verified", True, "signal.stereo_pure_gain_verified", failures)
 
     # 6. Audition Visual & Psychoacoustic Clarity (when has_ui_audition == True)
     has_ui = receipt.get("has_ui_audition")

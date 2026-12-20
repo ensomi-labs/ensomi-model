@@ -54,6 +54,7 @@ def _compliant_receipt() -> dict[str, Any]:
         "causal_claims_impulse_verified": True,
         "event_feature_bg_invariance_passed": True,
         "polyphonic_mix_stress_passed": True,
+        "stereo_pure_gain_verified": True,
         "has_ui_audition": True,
         "visual_color_min_delta_e": 0.21,
         "state_overwrites_track_hue": False,
@@ -146,15 +147,16 @@ def _killtest1b_paradigm_ac_witness() -> dict[str, Any]:
             "turn0_active_occupancy": 0.8212,  # 3,335 / 4,061 = 24.69 hits/s on 01 c01 (missing rank-0 beta_bg)
             "background_null_fpr": 0.8212,  # rank-0 uncalibrated against background null
             "has_acoustic_frontend": True,
-            "causal_claims_impulse_verified": False,  # symmetric FFT Gabor mask leaked 107-430 ms pre-ringing
+            "causal_claims_impulse_verified": False,  # symmetric FFT Gabor mask + reversed future-heavy asymmetric window leaked pre-ringing
             "event_feature_bg_invariance_passed": False,  # z_timbre used static mix erb_db instead of ΔE_attack
             "polyphonic_mix_stress_passed": False,  # mono autocorrelation hnr collapsed to 0.0 at SNR <= -2.7 dB
+            "stereo_pure_gain_verified": False,  # 0.5*(L+R) mono flattening at paradigm_ac_frontend.py:640
         }
     )
     return rec
 
 
-def test_killtest1b_paradigm_ac_witness_fails_on_all_four_defects(tmp_path: Path) -> None:
+def test_killtest1b_paradigm_ac_witness_fails_on_all_defects(tmp_path: Path) -> None:
     res = _run_gate(tmp_path, _killtest1b_paradigm_ac_witness(), "killtest1b.json")
     assert res.returncode == 1
     for check_id in (
@@ -163,6 +165,7 @@ def test_killtest1b_paradigm_ac_witness_fails_on_all_four_defects(tmp_path: Path
         "[signal.causal_claims_impulse_verified]",
         "[signal.event_feature_bg_invariance_passed]",
         "[signal.polyphonic_mix_stress_passed]",
+        "[signal.stereo_pure_gain_verified]",
     ):
         assert check_id in res.stdout, f"Missing expected Kill-Test 1B failure {check_id} in:\n{res.stdout}"
 
@@ -188,6 +191,7 @@ def test_killtest1b_paradigm_ac_witness_fails_on_all_four_defects(tmp_path: Path
         "causal_claims_impulse_verified",
         "event_feature_bg_invariance_passed",
         "polyphonic_mix_stress_passed",
+        "stereo_pure_gain_verified",
         "has_ui_audition",
         "visual_color_min_delta_e",
         "state_overwrites_track_hue",
@@ -236,6 +240,7 @@ def test_high_stacking_occupancy_waivers_and_non_ui_non_frontend_mode(tmp_path: 
         "causal_claims_impulse_verified",
         "event_feature_bg_invariance_passed",
         "polyphonic_mix_stress_passed",
+        "stereo_pure_gain_verified",
     ):
         del rec[k]
     rec["has_ui_audition"] = False
