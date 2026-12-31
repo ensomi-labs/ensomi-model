@@ -12,7 +12,7 @@ Use task-specific guidance only when its scope matches the work (Antigravity rea
 | --- | --- |
 | Experiment planning, pre-flight spec, metrics/noise floor, briefs, or verification | `.agent/skills/ensomi-research-guardrails/SKILL.md` |
 | Prose writing, review, trimming, and CoT-leakage removal | `.agent/skills/ensomi-prose/SKILL.md` |
-| Evidence-backed simplification surveys, dead/duplicate audits, and `alint` hygiene | `.agent/skills/ensomi-find-simplifications/SKILL.md` |
+| Evidence-backed simplification surveys, dead/duplicate audits, and guardrail hygiene | `.agent/skills/ensomi-find-simplifications/SKILL.md` |
 | Outgoing-diff test selection, executable gates, and safe git publication | `.agent/skills/ensomi-pre-push-checks/SKILL.md` |
 | Cross-repo shared facts, releases, tags, or Hugging Face uploads | `.agent/skills/ensomi-cross-repo-changes/SKILL.md`, `docs/ecosystem.md` |
 | Legacy R2 Hydra configs only (skip for `rhythm-v2`) | `.agents/skills/hydra-conventions/SKILL.md` |
