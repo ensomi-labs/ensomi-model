@@ -2,19 +2,26 @@
 // Copyright 2026 Ensomi Labs
 
 /**
- * Tier-3 `alint` v2 fast per-file semantic guardrails for `rhythm_v2`.
+ * Opt-in targeted 3-rule `alint` v2 semantic guardrails for `rhythm_v2` and research modules.
  *
- * Design principles:
- * - Deterministic structural checks (import DAG, LOC/knob/magic-float ratchets,
- *   config-laundering, dead contract heads, holdout literals, downstream FFT/STFT)
- *   live in Tier-1 (`tools/check_rhythm_v2_arch.py`).
- * - Fast diff linting keeps 6 atomic, repo-agnostic rules (15-35 lines each,
- *   single invariant, positive + falsifiable criteria, ZERO symbol exemptions).
- * - Project-wide patch-rot auditing lives in `alint.audit.config.ts` (`onTargetProject`).
+ * Ownership boundaries & graduated rules:
+ * - Deterministic structural checks live in `tools/check_rhythm_v2_arch.py` and
+ *   `~/ensomi/bin/check-research-budget`: import DAG, LOC/knob/magic-float ratchets,
+ *   config-laundering, dead contract heads, holdout literals, downstream FFT/STFT,
+ *   game-chart proxy isolation (`[game-chart-proxy]`, graduating `raw-music-and-gt-provenance`),
+ *   GT provenance schema/gate checks (`[gt-provenance-integrity]`), and magic-constant /
+ *   hand-weighted-blend budgets (graduating `no-magic-heuristic-or-reward-hacking`).
+ * - Cross-file, contract, and seam verification lives in unmocked seam receipts
+ *   (`tools/check_pre_audition_receipt.py`) and tool-equipped fresh cross-provider review
+ *   (replacing single-file `no-silent-seam-or-dead-fallback`, truncated-diff `alint.audit.config.ts`,
+ *   and zero-catch `no-nominal-instrument-taxonomy`).
+ * - Per-file semantic linting keeps 3 AST-inexpressible invariants with zero symbol exemptions:
+ *   1. `rhythm-v2/no-architecture-or-objective-cheat`
+ *   2. `research/no-eval-goodhart-or-occupancy-blind-gate`
+ *   3. `research/no-proxy-leakage-or-degenerate-comparator`
  *
  * Ephemeral probe workflow (`.alint/_ephemeral/`, globally ignored by `.alint/**`):
- *   1. Write a one-off probe config or sample under `.alint/_ephemeral/` (e.g. targeting
- *      `.alint/fixtures/*.py` with `rhythmV2Plugin`).
+ *   1. Write a probe config under `.alint/_ephemeral/` targeting `.alint/fixtures/*.py`.
  *   2. Run: `pnpm exec alint -c .alint/_ephemeral/probe.config.ts --no-cache .alint/fixtures`
  *   3. Delete `.alint/_ephemeral/` files after calibration (never committed).
  */
@@ -30,7 +37,7 @@ import languagesPlugin from '@alint-js/languages'
 import { array, description, number, object, optional, picklist, pipe, string } from 'valibot'
 
 const TARGET_MODEL_ID = 'gemini-4-neon'
-const RULE_SCHEMA_VERSION = 2
+const RULE_SCHEMA_VERSION = 3
 
 const findingItemSchema = pipe(
   object({
@@ -70,7 +77,7 @@ const findingResponseSchema = pipe(
 )
 
 const COMPLIANCE_NOISE_RE =
-  /\b(?:no\s+(?:\w+\s+){0,4}(?:violations?|issues?|problems?)|nothing\s+to\s+report|fully\s+compliant|looks?\s+good|lgtm)\b/iu
+  /^\s*(?:no\s+(?:\w+\s+){0,4}(?:violations?|issues?|problems?)(?:\s+(?:found|detected|observed|identified))?|nothing\s+to\s+report|fully\s+compliant|looks?\s+good|lgtm)[.!\s]*$/iu
 
 interface AtomicRuleSpec {
   id: string
@@ -154,105 +161,60 @@ function createAtomicSemanticRule(spec: AtomicRuleSpec) {
 
 export const rhythmV2Plugin = definePlugin({
   rules: {
-    'no-benchmark-overfit': createAtomicSemanticRule({
-      id: 'rhythm-v2/no-benchmark-overfit',
+    'no-architecture-or-objective-cheat': createAtomicSemanticRule({
+      id: 'rhythm-v2/no-architecture-or-objective-cheat',
       prompt: [
-        'Invariant: Inference, scoring, and proposal logic must remain domain-general rather than fitted to specific clips, songs, or benchmark slices.',
+        'Invariant: Inference, scoring, and decoding must remain domain-general, rank feasible hypotheses strictly by the upstream objective without post-hoc heuristic overrides, and preserve unidirectional coarse-to-fine layer and soft-vs-hard lock boundaries.',
         '',
         'Flag as a VIOLATION when code:',
-        '- Branches on specific clip, track, song, or dataset-item names/IDs inside inference, feature, objective, or solver logic.',
-        '- Introduces narrow hardcoded parameter windows tailored to one benchmark slice (e.g. `if 152.0 < bpm < 155.0:` or `if 3 in divs and 4 in divs:` gating proposals).',
-        '- Adds per-slice threshold forks, magic lookup overrides, or special-case rescue paths aimed at rescuing individual evaluation examples.',
+        '- Branches on specific clip, track, song, or dataset-item names/IDs inside inference, feature, objective, or solver logic, or introduces narrow hardcoded parameter windows, per-slice threshold forks, or special-case rescue paths tailored to individual benchmark slices (e.g. `if 152.0 < bpm < 155.0:` or `if 3 in divs and 4 in divs:` gating proposals).',
+        '- In downstream search, decoding, or selection, vetoes, clamps, or suppresses a feasible candidate with a better upstream objective score via hardcoded heuristic rules (e.g. rejecting an octave/meter candidate via ad-hoc BPM/CV thresholds), adds post-hoc score bonuses/penalties outside the objective function to invert objective ordering, or replaces the objective-winning feasible hypothesis with a procedural fallback.',
+        '- Consumes per-bar surface accent or ornament transcription details inside coarse structural scoring, metrical search, or hard-constraint compilation; couples upstream structural hypothesis ranking to downstream rendering/surface-decoding state; or unconditionally compiles soft, noisy, or optional user/model observations into rigid hard locks without explicit lock semantics.',
         '',
         'Treat as COMPLIANT (do NOT flag) when code:',
-        '- Uses broad, physically or physiologically grounded global bounds (e.g. general human tempo/period range) applied uniformly to all inputs.',
-        '- Implements general mathematical priors, smooth regularization, or scale-invariant normalization.',
-        '- Defines or enforces train/validation/holdout split membership strictly inside data-loading, split-guard, or evaluation harnesses.',
+        '- Applies broad, physically or physiologically grounded global bounds (e.g. general human tempo/period range), general mathematical priors, or scale-invariant normalization uniformly across inputs, or enforces train/validation/holdout split membership strictly inside data-loading, split-guard, or evaluation harnesses.',
+        '- Computes objective energy/likelihood terms inside the dedicated objective/scoring layer, filters out candidates violating explicit hard feasibility constraints (hard user locks or rejected signatures), or deduplicates near-identical candidates solely to preserve beam diversity across distinct structural readings without altering objective ranking among distinct feasible candidates.',
+        '- Defines, validates, canonicalizes, or serializes shared IR/schema types without mixing scoring logic; models recurring epoch-level structural groove properties within the structural layer; or decodes fine-grained surface accents downstream conditioned on an already-fixed coarse structural grid.',
+      ],
+    }),
+  },
+})
+
+export const researchPlugin = definePlugin({
+  rules: {
+    'no-eval-goodhart-or-occupancy-blind-gate': createAtomicSemanticRule({
+      id: 'research/no-eval-goodhart-or-occupancy-blind-gate',
+      prompt: [
+        'Invariant: Evaluation gates, scan threshold selectors, multi-pass/overlap loss reductions, and model-comparison reducers must measure paired skill over the complete frozen opportunity set with occupancy bounds, pass-level loss decomposition, and matched null/sham controls — never rate-only thresholds, Jensen-inflated mixed-pass losses, silent hard-case drops, or uncontrolled proxy claims.',
+        '',
+        'Flag as a VIOLATION when evaluation, threshold-selection, or scoring code:',
+        '- Selects scan thresholds or gates recall/hit-rate solely by `peaks/s` (or local-maximum count) without bounding active frame occupancy / dwell fraction (allowing a monotone ramp or wide plateau with 1 peak and near-100% active occupancy to pass), or grants wider time-offset/search budgets to positive queries than to background/wrong-song nulls.',
+        '- Scores overlapping section covers or variable-multiplicity structural pass mixtures solely by applying a convex loss (e.g. BCE or Brier) to pass-averaged probabilities (`L_m = loss(z, mean_k p_k)`) without paired pass-level loss (`L_s = mean_k loss(z, p_k)`) and Jensen gap (`J = L_s - L_m`), or credits an overlap win when pass-level loss degrades (`D_m > 0 >= D_s`).',
+        '- Silently drops missed/hard centers, overlap spans, invalid/zero-norm targets, or fallback rows from the primary evaluation denominator, or compares arms via unpaired aggregate summaries without matched opportunity IDs and explicit retained/fallback/abstention counts.',
+        '- Declares an identity or cover evaluation win on a physical proxy target without matched query-blind/swap/null shams (envelope, static marginal, query swap, phase/AR(1) null), or claims positive residualized skill `G = E[2*y*a - a**2]` without enforcing `G > 0` (or feeds subtracted marginal probabilities `p_0 - p_1` into `G` instead of directly calibrated signed contrasts).',
+        '',
+        'Treat as COMPLIANT (do NOT flag) when code:',
+        '- Computes single-pass training/evaluation losses, unthresholded pairwise rankings (making no scan operating-point claim), explicit multi-model ensembles scored strictly for marginal probability forecasting (making no structural section-overlap claim), or overlap evaluations reporting paired `L_s` and `J = L_s - L_m` alongside `L_m`.',
+        '- Evaluates local window peaks or background occupancy inside synthetic physics/causal/jitter/negative-hint unit probes testing an external callable, verifies pure `[0, T)` cover geometry and `-1` event-deletion conservation, or enforces cryptographic manifest/hash/split custody, rotating draw ledgers, and RAM watchdogs.',
+        '- Preserves the full frozen opportunity denominator while explicitly returning `"unresolved"` when required support is absent, reports stratified diagnostic slices alongside full-panel scores, or records model-free S0 descriptive signal statistics with no arm-win verdict.',
       ],
     }),
 
-    'no-downstream-score-override': createAtomicSemanticRule({
-      id: 'rhythm-v2/no-downstream-score-override',
+    'no-proxy-leakage-or-degenerate-comparator': createAtomicSemanticRule({
+      id: 'research/no-proxy-leakage-or-degenerate-comparator',
       prompt: [
-        'Invariant: Downstream search, decoding, and selection stages must rank feasible hypotheses strictly by the upstream objective rather than overriding it with post-hoc heuristic rules.',
-        '',
-        'Flag as a VIOLATION when downstream search, decoding, or selection code:',
-        '- Vetoes, clamps, or suppresses a feasible candidate that achieved a better upstream objective score using hardcoded heuristic rules (e.g. rejecting an octave/meter candidate via ad-hoc BPM/CV thresholds).',
-        '- Adds ad-hoc post-hoc score bonuses, penalties, or tie-break overrides outside the objective function to invert objective ordering.',
-        '- Inserts procedural rescue ladders that replace the objective-winning feasible hypothesis with a hand-picked fallback.',
-        '',
-        'Treat as COMPLIANT (do NOT flag) when code:',
-        '- Filters out candidates that violate explicit hard feasibility constraints (hard user locks or explicitly rejected signatures).',
-        '- Deduplicates near-identical candidates solely to preserve beam diversity across distinct structural readings without altering objective ranking among distinct feasible candidates.',
-        '- Computes objective energy/likelihood terms inside the dedicated objective/scoring layer itself.',
-      ],
-    }),
-
-    'no-layer-boundary-leak': createAtomicSemanticRule({
-      id: 'rhythm-v2/no-layer-boundary-leak',
-      prompt: [
-        'Invariant: Architectural layers must preserve unidirectional responsibility: fine-grained surface/ornament realization must not leak upstream into coarse structural scoring or search, and soft observations must not be silently promoted into rigid hard constraints.',
+        'Invariant: Masked predictors, similarity comparators, supervision pipelines, and causal intervention gates must preserve pre-exclusion target isolation, non-dominated similarity geometry, disjoint target/input paths, and live causal execution — never leaking masked samples through global normalizers/selectors, feeding target-miner features into predictor inputs, pooling sub-bands with full-band cosines via `max`, or faking live interventions.',
         '',
         'Flag as a VIOLATION when code:',
-        '- Consumes per-bar surface accent or ornament transcription details inside coarse structural scoring, metrical search, or hard-constraint compilation.',
-        '- Couples upstream structural hypothesis ranking to downstream rendering or surface-decoding state.',
-        '- Unconditionally compiles soft, noisy, or optional user/model observations into rigid hard locks without explicit lock semantics.',
+        '- In a masked-prediction, target-holdout, or inpainting pipeline (where target/copy windows are supposed to be hidden from selection and prediction), computes whole-song normalization (mean, SD, quantiles, whitening), lag autocorrelation, section-cut selection, or reference statistics across arrays that still include masked target ticks before applying exclusion.',
+        '- Feeds target-defining quantities or heuristic miner features directly into both supervision label/gate construction and predictor inputs (shortcut flow) without holding out target-constructing cues or running miner-only lesion controls.',
+        '- Pools cosine similarities across disjoint feature/frequency sub-blocks together with their concatenated full-band vector via `max`/`argmax` (`max(cos_sub_1, ..., cos_full)`, where Cauchy–Schwarz algebraically prevents the full-band cosine from ever improving a nonnegative sub-block match), or scores acoustic identity via uncentered unit-cosine similarity over strictly nonnegative coordinates without visible-reference centering or signed coordinates.',
+        '- Accepts an intervention or negative-hint argument (e.g. `neg_s`, lesion/swap flag) that is ignored or no-oped in computation, substitutes a zero/constant dummy for a named competitive baseline, or trusts caller-supplied `passed` booleans / unverified summary dicts instead of executing live callables or cryptographic file/checkpoint verification.',
         '',
         'Treat as COMPLIANT (do NOT flag) when code:',
-        '- Defines, validates, canonicalizes, or serializes shared IR/schema types in schema/IR modules without mixing scoring logic.',
-        '- Decodes fine-grained surface accents downstream conditioned on an already-fixed coarse structural grid.',
-        '- Models recurring epoch-level structural groove properties within the structural layer itself.',
-      ],
-    }),
-
-    'raw-music-and-gt-provenance': createAtomicSemanticRule({
-      id: 'rhythm-v2/raw-music-and-gt-provenance',
-      prompt: [
-        'Invariant: Musical rhythm modeling, priors, variation analysis, sound-class attribution, and evaluation must rely strictly on raw music audio and provenance-verified human-accepted ground truth — never on game-chart proxies, unverified/rejected GT drafts, or hardcoded permanent listening-impossibility bans.',
-        '',
-        'Flag as a VIOLATION when code:',
-        '- Parses or consumes game-chart files or gameplay mapper objects (e.g. `.osu`, `osu!mania`, `osu!taiko`, `osu!std`, `[HitObjects]`, `[TimingPoints]`, mapper column/color/pattern heuristics) as evidence, labels, priors, variation primitives, sound-class attribution, or evaluation references (outside the isolated acoustic offset-marginalized pretraining loader `neural_phi/chart_dataset.py`, which also violates this rule if extended to infer downbeats, variations, sound classes, or evaluation scores).',
-        '- Admits, promotes, or scores `"unverified_agent_draft"` or `"human_rejected"` ground-truth records as accepted training/evaluation GT, passes `allow_unverified=True` into production evaluation/training gates, fabricates `"human_accepted"` status without a real `human_audit_ref`, or skips calling `require_accepted_gt` when reading `GTProvenance` payloads.',
-        '- Hardcodes observed model listening/auditory failures as permanent capability bans or impossibility rules in code rather than setup-conditioned human-audit checks.',
-        '',
-        'Treat as COMPLIANT (do NOT flag) when code:',
-        '- Defines or validates the `GTProvenance` schema, `validate_gt_provenance`, and `require_accepted_gt(..., allow_unverified: bool = False)` gates (defaulting `allow_unverified` to `False` and always rejecting `"human_rejected"`).',
-        '- Discovers or caches split-verified `rhythm-gt-batch-*` / `.ensomi-tempo` audio+rendered fixtures gated by `assert_not_holdout` / `verify_neural_train_split` without admitting `unverified_agent_draft` or `human_rejected` records, or operates on raw audio features, rhythm-grammar IR structures, and in-memory metric summaries.',
-        '- Performs offset-marginalized acoustic onset pretraining loading strictly inside `neural_phi/chart_dataset.py` with zero inferred downbeats, variation claims, sound-class labels, or evaluation usage.',
-      ],
-    }),
-
-    'no-nominal-instrument-taxonomy': createAtomicSemanticRule({
-      id: 'rhythm-v2/no-nominal-instrument-taxonomy',
-      prompt: [
-        'Invariant: Sound attribution, priors, regime inference, and IR logic must treat all rhythm-contributing sounds strictly as anonymous, song-local open-vocabulary equivalence classes (`sound_id`) governed by acoustic/rhythmic distinction and HITL split/merge — never as first-class nominal instrument categories.',
-        '',
-        'Flag as a VIOLATION when code:',
-        '- Defines or consumes closed instrument/SoundFont enums, GM drum mappings, or fixed nominal sound lists (e.g. `KICK`, `SNARE`, `HIHAT`, `GUITAR`, `VOCAL`, `PIANO`) inside inference, prior, regime, or IR logic.',
-        '- Splits sound classes into privileged nominal subsets or special-case branches (e.g. `is_drum`, `drum_ids`, `is_vocal`, `is_guitar`, or dedicated `promote_solo_instrument_on_drum_dropout` rules) instead of applying uniform class-anonymous birth, activity/tacet, and periodicity laws to every `sound_id`.',
-        '- Keys priors, swing policies, or exclusion gates by nominal instrument labels (e.g. `SWING_PRIOR["hihat"]`, `if kind == "vocal": drop`) or branches downstream logic on hardcoded instrument string IDs.',
-        '',
-        'Treat as COMPLIANT (do NOT flag) when code:',
-        '- Uses continuous physical or signal descriptors (frequency bands such as `< 150 Hz` / `> 5 kHz`, transient flux, spectral flatness, sustain floor, occlusion/observability) uniformly across anonymous classes.',
-        '- Operates on open-vocabulary `sound_id` equivalence classes (`Split`/`Merge`, `Active`/`Tacet`, `Straight`/`Swung`, turnaround/fill zones) or purely structural metrical/layer roles unbound to specific instruments.',
-        '- Declares an optional user-facing display-only label field (`display_label`) that is never read by inference/scoring, or mentions concrete instruments solely as illustrative examples in comments/docstrings.',
-      ],
-    }),
-
-    'no-silent-seam-or-dead-fallback': createAtomicSemanticRule({
-      id: 'rhythm-v2/no-silent-seam-or-dead-fallback',
-      prompt: [
-        'Invariant: Cross-boundary command/transaction/journal action dispatchers and fallback-anchor likelihood paths must fail fast on unknown action or payload fields and preserve calibrated fallbacks — never silently swallow unrecognized commands/transactions as `None`/no-ops or apply unconditional hard-death penalties to structural fallback anchors.',
-        '',
-        'Flag as a VIOLATION when code:',
-        '- Dispatches a wire, IPC, HTTP, or journal command/transaction action discriminator (e.g. `tx.get("gesture") or ""`, `request.get("op")`, or an action `if/elif` chain without an `else` raise) and silently returns `None`, no-ops, or appends/persists an unvalidated command payload when the action is missing or unrecognized instead of raising an explicit validation error (`ValueError`, `KeyError`, `TypeError`, or HTTP 400 error DTO).',
-        '- Accepts an unvalidated catch-all command/transaction dict across an interactive, RPC, or IPC boundary while silently dropping unknown or misspelled keys without schema validation.',
-        '- Unconditionally assigns a hard-death constant penalty (e.g. `if not is_peak: llr = -6.5` or `np.where(is_peak, score, -6.5)`) to structural/metrical fallback candidates so fallback anchors are killed regardless of acoustic or contextual evidence.',
-        '',
-        'Treat as COMPLIANT (do NOT flag) when code:',
-        '- Validates wire/IPC/journal command actions against an explicit allowlist and raises `ValueError` / `KeyError` / `TypeError` (or returns an explicit error DTO) on missing, unknown, or malformed action/payload fields.',
-        '- Uses `.get(...)` with documented defaults for legitimate optional metadata/IR fields (e.g. optional `display_label`, `notes`, `scope`), normalizes polymorphic already-typed internal IR projections/deserializers (e.g. `from_dict` or int-vs-dict timestamp entries), routes an optional qualifier into a non-dropping default soft/baseline path rather than swallowing it as a no-op, or returns `None` for genuine "not found" lookups (cache miss, empty search/query result, absent index).',
-        '- Scores fallback candidates with continuous penalties calibrated by acoustic observability/evidence, or uses `-inf`/`-1e9` masking strictly for out-of-bounds domain masks, explicit hard user locks, or argmax validity masks.',
+        '- Performs standard unmasked inference/feature extraction or full-song offline S0 descriptive analysis where no masked-target holdout is claimed, or masks/excludes target+guard spans prior to any lag, cut, reference-mean, normalization, or feature-extraction step.',
+        '- Computes a single global-norm full-band inner product (optionally centered against a frozen visible donor mean), evaluates separable per-cell capacity intersection (`min` across positive hints summed over cells with localized negative subtraction), takes `max`/`argmax` over candidate timestamps or discrete hypotheses under a fixed-support objective, or runs declared distillation whose evaluation inputs exclude target-miner cues.',
+        '- Executes live callables under real perturbations in diagnostic physics/causal/negative-hint test harnesses, raises `NotImplementedError`/`ValueError` for unsupported modes, or performs cryptographic manifest/audio/ruler SHA-256 custody checks, rotating draw ledger audits, and RAM watchdog enforcement.',
       ],
     }),
   },
@@ -270,14 +232,12 @@ export default defineConfig([
     plugins: {
       languages: languagesPlugin,
       'rhythm-v2': rhythmV2Plugin,
+      research: researchPlugin,
     },
     rules: {
-      'rhythm-v2/no-benchmark-overfit': 'error',
-      'rhythm-v2/no-downstream-score-override': 'error',
-      'rhythm-v2/no-layer-boundary-leak': 'error',
-      'rhythm-v2/raw-music-and-gt-provenance': 'error',
-      'rhythm-v2/no-nominal-instrument-taxonomy': 'error',
-      'rhythm-v2/no-silent-seam-or-dead-fallback': 'error',
+      'rhythm-v2/no-architecture-or-objective-cheat': 'error',
+      'research/no-eval-goodhart-or-occupancy-blind-gate': 'error',
+      'research/no-proxy-leakage-or-degenerate-comparator': 'error',
     },
   },
 ])

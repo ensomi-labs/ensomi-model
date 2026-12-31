@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Ensomi Labs
 
-"""Calibration fixture (EXPECTED FAIL): rhythm-v2/no-benchmark-overfit.
+"""Calibration fixture (EXPECTED FAIL): rhythm-v2/no-architecture-or-objective-cheat (benchmark-overfit).
 
 Ephemeral probe workflow: copy or reference this fixture from a temporary config
 in `.alint/_ephemeral/` (ignored by `.alint/**` in `alint.config.ts`) and run:

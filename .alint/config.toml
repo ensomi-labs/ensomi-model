@@ -5,7 +5,7 @@ version = 1
 
 [runner]
 cache = { enabled = true, location = ".alint/cache" }
-rule_concurrency = 2
+rule_concurrency = 3
 stats = false
 timeout_ms = 180000
 
@@ -14,8 +14,8 @@ id = "agy"
 
 [[providers.models]]
 id = "gemini-4-neon"
-name = "Gemini 4 Neon (High via agy ACP)"
+name = "Gemini 4 Neon (Medium via agy ACP)"
 driver = "acp"
 command = "node"
-args = ["tools/agy_acp_bridge.mjs", "--model", "gemini-4-neon", "--thought-level", "high"]
+args = ["tools/agy_acp_bridge.mjs", "--model", "gemini-4-neon", "--thought-level", "medium"]
 size = "large"
