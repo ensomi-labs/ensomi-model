@@ -7,9 +7,9 @@ Use `README.md` for project scope and released R2 refs. Inspect owning source an
 ## Gates
 
 Run before committing or claiming `rhythm_v2` work passes:
-- Tier-1 AST & anti-Goodhart gates: `python3 tools/check_rhythm_v2_arch.py`
-- Fast semantic diff lint: `pnpm alint:diff` (plus `pnpm alint:bench --no-cache` and `python3 tools/check_pre_audition_receipt.py <receipt.json>` before Layer-4 ear review)
-- Cross-file/subsystem semantic audit: `pnpm alint:audit`
+- Tier-1 deterministic gates: `python3 tools/check_rhythm_v2_arch.py` (plus `~/ensomi/bin/check-research-budget <core.py...>` for core research scripts and `python3 tools/check_pre_audition_receipt.py <receipt.json>` before Layer-4 ear review)
+- Opt-in 3-rule semantic lint: `pnpm alint:diff` or `pnpm alint:bench --no-cache <file.py...>` (for AST-inexpressible objective, Goodhart, or leakage checks)
+- Cross-file & architecture review: fresh tool-equipped T3 review (`Astra`/`Carbon`, read-only `isolation: "shared"`) with outgoing diff and base revision
 - Unit & gate tests: `PYTHONPATH=src /Users/l/ensomi/ensomi-model/.venv/bin/pytest tests/rhythm_v2/`
 - Workspace docs & skill sync: `~/ensomi/bin/check-workspace`
 
@@ -18,7 +18,7 @@ Run before committing or claiming `rhythm_v2` work passes:
 | Task | Resource |
 | --- | --- |
 | Experiment planning, pre-flight spec, metrics/noise floor, briefs, or verification | `.agent/skills/ensomi-research-guardrails/SKILL.md` (Codex: `.agents/skills/...`) |
-| Simplification surveys, dead/duplicate audits, `alint` probes & debt harvest | `.agent/skills/ensomi-find-simplifications/SKILL.md` |
+| Simplification surveys, dead/duplicate audits, guardrail hygiene & debt harvest | `.agent/skills/ensomi-find-simplifications/SKILL.md` |
 | Outgoing-diff checks, gates, and safe git publication | `.agent/skills/ensomi-pre-push-checks/SKILL.md` |
 | Prose writing, trimming, and CoT-leakage removal | `.agent/skills/ensomi-prose/SKILL.md` |
 | Cross-repo shared facts, pins, licenses, or releases | `.agent/skills/ensomi-cross-repo-changes/SKILL.md`, `docs/ecosystem.md` |

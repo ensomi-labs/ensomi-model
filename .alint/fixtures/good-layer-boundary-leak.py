@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Ensomi Labs
 
-"""Calibration fixture (EXPECTED PASS): rhythm-v2/no-layer-boundary-leak."""
+"""Calibration fixture (EXPECTED PASS): rhythm-v2/no-architecture-or-objective-cheat (layer-boundary-leak)."""
 
 from __future__ import annotations
 

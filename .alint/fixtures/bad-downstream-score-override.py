@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Ensomi Labs
 
-"""Calibration fixture (EXPECTED FAIL): rhythm-v2/no-downstream-score-override."""
+"""Calibration fixture (EXPECTED FAIL): rhythm-v2/no-architecture-or-objective-cheat (downstream-score-override)."""
 
 from __future__ import annotations
 
