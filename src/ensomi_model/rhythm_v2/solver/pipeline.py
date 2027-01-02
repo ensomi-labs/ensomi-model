@@ -254,35 +254,34 @@ class CompositionalSolverV2:
         )
 
         rep_matches = _collect_repeat_matches_if_kept(doc, phi, rep_graph)
+        active_sigs = {row[5] for row in selected_raw}
         polished_proposals: list[Layer12Proposal] = []
         for idx_p, (cand_doc, cand_micro_sc, cand_rank_sc, eff_clk, tag, old_sig, old_lbl) in enumerate(selected_raw):
+            final_doc, final_score, sig_key, label, final_clk = cand_doc, cand_rank_sc, old_sig, old_lbl, eff_clk
             if idx_p == 0:
                 pol_doc, pol_micro_sc = polish_proposal_document(
                     cand_doc, phi, micro_obj, scope_us,
                     soft_hits_us=compiled.soft_rhythmic_hits_us, initial_score=cand_micro_sc, config=self.config,
                 )
-            else:
-                pol_doc, pol_micro_sc = cand_doc, cand_micro_sc
-            if pol_doc is cand_doc:
-                final_score, sig_key, label, final_clk = cand_rank_sc, old_sig, old_lbl, eff_clk
-            else:
-                final_score = (
-                    macro_ebm.evaluate_decoupled(pol_doc, phi, scope_us=scope_us, soft_hits_us=compiled.soft_rhythmic_hits_us)
-                    if macro_ebm is not None
-                    else pol_micro_sc
-                )
-                sig_key, _macro_sig, label, final_clk = _compute_proposal_signature_and_label(pol_doc, scope_us, eff_clk)
+                if pol_doc is not cand_doc:
+                    pol_score = (
+                        macro_ebm.evaluate_decoupled(pol_doc, phi, scope_us=scope_us, soft_hits_us=compiled.soft_rhythmic_hits_us)
+                        if macro_ebm is not None else pol_micro_sc
+                    )
+                    pol_sig, pol_msig, pol_lbl, pol_clk = _compute_proposal_signature_and_label(pol_doc, scope_us, eff_clk)
+                    if (
+                        pol_score.total_nats <= cand_rank_sc.total_nats
+                        and pol_sig not in banned and pol_msig not in banned
+                        and (pol_sig == old_sig or pol_sig not in active_sigs)
+                    ):
+                        active_sigs.discard(old_sig)
+                        active_sigs.add(pol_sig)
+                        final_doc, final_score, sig_key, label, final_clk = pol_doc, pol_score, pol_sig, pol_lbl, pol_clk
             pid_hash = hashlib.sha256(f"{scope_us[0]}|{scope_us[1]}|{sig_key}|{tag}|{idx_p}".encode("utf-8")).hexdigest()[:10]
             polished_proposals.append(
                 Layer12Proposal(
-                    proposal_id=f"prop_{pid_hash}",
-                    label=label,
-                    scope_us=scope_us,
-                    document=pol_doc,
-                    score=final_score,
-                    primary_clock=final_clk,
-                    repeat_matches=(),
-                    signature_key=sig_key,
+                    proposal_id=f"prop_{pid_hash}", label=label, scope_us=scope_us, document=final_doc,
+                    score=final_score, primary_clock=final_clk, repeat_matches=(), signature_key=sig_key,
                 )
             )
 
