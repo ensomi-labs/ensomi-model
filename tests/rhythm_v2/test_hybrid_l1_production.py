@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from ensomi_model.rhythm_v2.contracts import PhiEvidence, SolverV2Config
 from ensomi_model.rhythm_v2.intent import StatelessIntentCompiler
@@ -44,11 +46,17 @@ from ensomi_model.rhythm_v2.objective import (
     L3PhysObjective,
     decompose_l3_features,
 )
+import ensomi_model.rhythm_v2.objective.l1_ebm as l1_ebm_mod
 from ensomi_model.rhythm_v2.solver import (
     CompositionalSolverV2,
     UnifiedSwitchingDBN,
     build_candidate_clock_lattice,
+    polish_proposal_document,
 )
+from ensomi_model.rhythm_v2.solver.changepoint_dp import propose_l1_skeletons
+from ensomi_model.rhythm_v2.solver.l2_decoder import decode_and_rerank_l2
+import ensomi_model.rhythm_v2.solver.pipeline as pipeline_mod
+from ensomi_model.rhythm_v2.solver.pipeline import _preselect_l1_skeletons, _select_diverse_candidates
 from ensomi_model.rhythm_v2.solver.rubato_fit import (
     compress_beats_hermite_v1,
     eval_keyframes_beat_times_s,
@@ -422,3 +430,142 @@ def test_e_f_decoupled_ebm_exact_identity_high_cv_bar_ssm_and_legacy_onnx(tmp_pa
             phi_leg = NeuralPhiExtractorV1(NeuralPhiConfig(model_path=str(legacy_onnx), device="cpu")).extract(pcm, 44_100)
             phi_leg.validate()
             assert not hasattr(phi_leg, "disp_lag_s")
+
+
+def test_g_waff_unit_ratio_calibration_and_phi0_v2_backend_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """(g) Exact `w_aff == w_pa == 3.656400` calibration, non-fragile `phi0_v2` unit-weight guard, and explicit custom weights."""
+    assert DEFAULT_L1_EBM_WEIGHTS[0] == 3.656400
+    assert DEFAULT_L1_EBM_WEIGHTS[1] == 3.656400
+    assert DEFAULT_L1_EBM_WEIGHTS[0] == DEFAULT_L1_EBM_WEIGHTS[1]
+
+    dur_us = 6_000_000
+    doc = RhythmGrammarDocument(
+        durationUs=dur_us,
+        l0Gauges={"ep": L0EpochGauge(epochId="ep", meter=MeterSpec(4, 4))},
+        l1Timeline=[
+            L1PulseEpoch(
+                id="ep",
+                rangeUs=(0, dur_us),
+                keyframes=[L1BeatKeyframe(0, 500_000, downbeat=True), L1BeatKeyframe(10, 5_500_000)],
+                headBeatSpanUs=500_000,
+                tailBeatSpanUs=500_000,
+            )
+        ],
+        l2MicroSpans=[L2MicroSpan(id="ms", epochId="ep", qStart=Rational(0, 1), qEnd=Rational(10, 1), divisions=[2])],
+    )
+    phi_neural = replace(_make_phi(6.0, list(np.arange(0.50, 5.55, 0.50))), backend_name="phi_theta_v03")
+    phi_p0 = replace(phi_neural, backend_name="phi0_v2")
+    f_full = decompose_l3_features(doc, phi_neural)
+    f_l1 = decompose_l3_features(l1_ebm_mod.strip_editable_in_scope_l2(doc), phi_neural)
+    l3_unit_sc = L3PhysObjective().evaluate(doc, phi_p0)
+
+    # 1. Default & weights=None instances isolate phi0_v2 to unit L3PhysObjective while scoring neural backends with DEFAULT_L1_EBM_WEIGHTS.
+    for ebm_def in (DecoupledL1EBM(), DecoupledL1EBM(weights=None)):
+        assert ebm_def.weights == DEFAULT_L1_EBM_WEIGHTS
+        assert ebm_def.evaluate(doc, phi_p0) == l3_unit_sc
+        assert ebm_def.evaluate_decoupled(doc, phi_p0) == l3_unit_sc
+        exp_neural = float(np.dot(np.asarray(DEFAULT_L1_EBM_WEIGHTS, dtype=np.float64), f_full))
+        assert abs(ebm_def.evaluate(doc, phi_neural).total_nats - exp_neural) < 1e-12
+        exp_dec = float(np.dot(np.asarray(DEFAULT_L1_EBM_WEIGHTS, dtype=np.float64), f_l1) + 1e-3 * np.sum(f_full - f_l1))
+        assert abs(ebm_def.evaluate_decoupled(doc, phi_neural).total_nats - exp_dec) < 1e-12
+
+    # Rebinding module DEFAULT_L1_EBM_WEIGHTS does not break phi0_v2 isolation on existing or newly constructed default instances.
+    ebm_before = DecoupledL1EBM()
+    monkeypatch.setattr(l1_ebm_mod, "DEFAULT_L1_EBM_WEIGHTS", tuple(2.0 * w for w in DEFAULT_L1_EBM_WEIGHTS))
+    assert ebm_before.evaluate(doc, phi_p0) == l3_unit_sc
+    assert ebm_before.evaluate_decoupled(doc, phi_p0) == l3_unit_sc
+    assert DecoupledL1EBM().evaluate_decoupled(doc, phi_p0) == l3_unit_sc
+    monkeypatch.undo()
+
+    # 2. Explicit weights=(...) (including passing DEFAULT_L1_EBM_WEIGHTS explicitly) applies custom weights on every backend.
+    custom_w = tuple(0.5 + 0.1 * i for i in range(len(FEATURE_NAMES)))
+    ebm_custom = DecoupledL1EBM(weights=custom_w)
+    assert ebm_custom.weights == custom_w
+    exp_custom = float(np.dot(np.asarray(custom_w, dtype=np.float64), f_full))
+    assert abs(ebm_custom.evaluate(doc, phi_p0).total_nats - exp_custom) < 1e-12
+    assert abs(ebm_custom.evaluate(doc, phi_neural).total_nats - exp_custom) < 1e-12
+
+    ebm_explicit_def = DecoupledL1EBM(weights=DEFAULT_L1_EBM_WEIGHTS)
+    exp_explicit_dec = float(np.dot(np.asarray(DEFAULT_L1_EBM_WEIGHTS, dtype=np.float64), f_l1) + 1e-3 * np.sum(f_full - f_l1))
+    assert abs(ebm_explicit_def.evaluate_decoupled(doc, phi_p0).total_nats - exp_explicit_dec) < 1e-12
+    assert replace(ebm_custom, weights=None).evaluate_decoupled(doc, phi_p0) == l3_unit_sc
+
+
+def test_h_stage3_polish_monotone_ranking_and_signature_collision_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """(h) Stage-3 polish rejects `L3PhysObjective`-improving shifts that degrade `DecoupledL1EBM` or collide with tabu/sibling signatures."""
+    dur_s, dur_us = 8.0, 8_000_000
+    t2 = np.arange(int(round(dur_s * 200.0)) + 1, dtype=np.float64) / 200.0
+    t4 = np.arange(int(round(dur_s * 400.0)) + 1, dtype=np.float64) / 400.0
+    t5 = np.arange(int(round(dur_s * 50.0)) + 1, dtype=np.float64) / 50.0
+    pa = np.full(t2.shape, 0.02, dtype=np.float32)
+    ah = np.full(t2.shape, 0.02, dtype=np.float32)
+    asec = np.full(t2.shape, 0.02, dtype=np.float32)
+    for bt in np.arange(0.50, 7.55, 0.50):
+        pa += np.float32(24.0) * np.exp(-0.5 * ((t2 - bt) / 0.008) ** 2).astype(np.float32)
+        if bt + 0.25 <= 7.55:
+            pa += np.float32(15.0) * np.exp(-0.5 * ((t2 - (bt + 0.25)) / 0.008) ** 2).astype(np.float32)
+        g_shift = np.exp(-0.5 * ((t2 - (bt + 0.024)) / 0.009) ** 2).astype(np.float32)
+        ah += np.float32(110.0) * g_shift
+        asec += np.float32(110.0) * g_shift
+    sim = np.zeros((t5.shape[0], 32), dtype=np.float32)
+    sim[:, 0] = 1.0
+    phi = PhiEvidence(
+        sr=44_100, start_s=0.0, duration_s=dur_s, times_200=t2,
+        pulse_attack=pa, accent_heavy=ah, accent_sec=asec, tatum_fine=(0.1 * pa).astype(np.float32),
+        pulse_active=np.full(t2.shape, 0.92, dtype=np.float32), sigma_pcenter=np.full(t2.shape, 0.009, dtype=np.float32),
+        times_400=t4, hf_roll_density=np.zeros(t4.shape, dtype=np.float32), hf_retrig_wav=np.zeros(t4.shape, dtype=np.float32),
+        times_50=t5, sim_embed_50=sim, bar_novelty_50=np.zeros(t5.shape, dtype=np.float32),
+        sub_wav_44k=np.zeros(64, dtype=np.float32), env_2khz=np.zeros(64, dtype=np.float32),
+        backend_name="phi_theta_v03",
+    )
+    blank = RhythmGrammarDocument(durationUs=dur_us, l1Timeline=[L1BreakSpan(id="b", rangeUs=(0, dur_us))])
+    doors = ActiveKernelDoors(scopeUs=(0, dur_us), coarseBeats=[{"atUs": 500_000}])
+    cfg = SolverV2Config()
+    micro_obj, macro_ebm = L3PhysObjective(), DecoupledL1EBM()
+    comp = StatelessIntentCompiler(config=cfg).compile(blank, phi, doors)
+    skels = _preselect_l1_skeletons(
+        propose_l1_skeletons(blank, phi, comp, doors, cfg),
+        phi, (0, dur_us), comp.soft_rhythmic_hits_us, macro_ebm, micro_obj, frozenset(), cfg.top_k_offers,
+    )
+    rer = decode_and_rerank_l2(skels, phi, micro_obj, (0, dur_us), soft_hits_us=comp.soft_rhythmic_hits_us, config=cfg)
+    sel = _select_diverse_candidates(rer, phi, (0, dur_us), comp.soft_rhythmic_hits_us, macro_ebm, frozenset(), cfg.top_k_offers)
+    assert len(sel) >= 2
+    cd0, ms0, rs0, _clk0, _tag0, sk0, _lb0 = sel[0]
+    rs1, sk1 = sel[1][2], sel[1][5]
+
+    # Confirm unmocked fixture triggers the exact Stage-3 objective mismatch (micro improves, macro degrades past runner-up).
+    pol_doc, pol_ms = polish_proposal_document(cd0, phi, micro_obj, (0, dur_us), soft_hits_us=comp.soft_rhythmic_hits_us, initial_score=ms0, config=cfg)
+    pol_rs = macro_ebm.evaluate_decoupled(pol_doc, phi, scope_us=(0, dur_us), soft_hits_us=comp.soft_rhythmic_hits_us)
+    assert pol_doc is not cd0
+    assert pol_ms.total_nats < ms0.total_nats
+    assert pol_rs.total_nats > rs1.total_nats > rs0.total_nats
+
+    # CompositionalSolverV2 must reject the degrading polish and preserve Stage-2 winner order & exact document.
+    solver = CompositionalSolverV2(config=cfg)
+    props = solver.solve(blank, phi, doors=doors)
+    assert props[0].signature_key == sk0
+    assert props[0].document == cd0
+    assert abs(props[0].score.total_nats - rs0.total_nats) < 1e-12
+    assert len({p.signature_key for p in props}) == len(props)
+
+    # Also verify polish rejection when polished signature collides with a sibling offer or tabu_signatures.
+    better_doc = replace(
+        sel[1][0],
+        l2MicroSpans=[L2MicroSpan(id="ms_dup", epochId=sel[1][0].l1Timeline[0].id, qStart=Rational(0, 1), qEnd=Rational(4, 1), divisions=[2])],
+    )
+    # 1. Sibling duplicate signature collision: polish returns sel[1]'s document with artificially lower score if unguarded.
+    monkeypatch.setattr(pipeline_mod, "polish_proposal_document", lambda *_a, **_kw: (sel[1][0], ms0))
+    monkeypatch.setattr(
+        pipeline_mod,
+        "DecoupledL1EBM",
+        lambda: DecoupledL1EBM(weights=tuple(0.0 for _ in FEATURE_NAMES)),
+    )
+    props_dup = solver.solve(blank, phi, doors=doors)
+    assert len({p.signature_key for p in props_dup}) == len(props_dup)
+
+    # 2. Tabu signature collision: polish drifts into a banned signature even with 0.0 energy.
+    dup_sig = pipeline_mod._compute_proposal_signature_and_label(better_doc, (0, dur_us), None)[0]
+    assert dup_sig != sk1
+    monkeypatch.setattr(pipeline_mod, "polish_proposal_document", lambda *_a, **_kw: (better_doc, ms0))
+    props_tabu = solver.solve(blank, phi, doors=doors, tabu_signatures=(dup_sig,))
+    assert all(p.signature_key != dup_sig for p in props_tabu)

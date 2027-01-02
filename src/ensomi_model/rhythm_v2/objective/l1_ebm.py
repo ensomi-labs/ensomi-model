@@ -10,7 +10,7 @@ strictly decoupled from conditional Stage-2 Layer-2 microstructure decoding.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Sequence
 
 import numpy as np
@@ -38,10 +38,12 @@ FEATURE_NAMES: tuple[str, ...] = (
     "soft_intent",
 )
 
+_POIS_PA_WEIGHT: float = 3.656400
+
 # Frozen 2-stage orthogonal Train-10 LOTO-CV weights (Stage-1 active b*=20,l*=1e-2; Stage-2 regime l_brk*=0.1).
 DEFAULT_L1_EBM_WEIGHTS: tuple[float, ...] = (
-    0.0,       # 0: pois_aff (decoupled to Stage-2 L3PhysObjective L2 anti-confetti)
-    3.656400,  # 1: pois_rew_pa
+    _POIS_PA_WEIGHT,  # 0: pois_aff (4-channel unit-ratio Poisson rate compensator, w_aff = w_pa)
+    _POIS_PA_WEIGHT,  # 1: pois_rew_pa
     0.0,       # 2: pois_rew_ah
     0.0,       # 3: pois_rew_as
     0.0,       # 4: pois_rew_tf
@@ -63,17 +65,11 @@ _UNIT_L3_WEIGHTS: tuple[float, ...] = (1.0,) * len(FEATURE_NAMES)
 
 
 def decompose_l3_features(
-    doc: RhythmGrammarDocument,
-    phi: PhiEvidence,
-    *,
-    scope_us: tuple[int, int] | None = None,
-    soft_hits_us: Sequence[int] | None = None,
-    extra_soft_intent_nats: float = 0.0,
+    doc: RhythmGrammarDocument, phi: PhiEvidence, *,
+    scope_us: tuple[int, int] | None = None, soft_hits_us: Sequence[int] | None = None, extra_soft_intent_nats: float = 0.0,
 ) -> np.ndarray:
     """Return the exact 16-feature `float64` vector whose unit sum equals `L3PhysObjective.evaluate`."""
-    return _evaluate_l3_feature_vector(
-        doc, phi, scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats
-    )
+    return _evaluate_l3_feature_vector(doc, phi, scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats)
 
 
 def strip_editable_in_scope_l2(
@@ -102,21 +98,28 @@ def strip_editable_in_scope_l2(
     return doc if len(kept) == len(doc.l2MicroSpans) else replace(doc, l2MicroSpans=kept)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, init=False)
 class DecoupledL1EBM:
     """Convex non-negative Layer-1 macro-hypothesis energy implementing `L3Objective`."""
 
-    weights: tuple[float, ...] = DEFAULT_L1_EBM_WEIGHTS
+    weights: tuple[float, ...]
+    _explicit_weights: bool = field(init=False, repr=False)
 
-    def __post_init__(self) -> None:
-        if len(self.weights) != len(FEATURE_NAMES):
-            raise ValueError(f"DecoupledL1EBM expected {len(FEATURE_NAMES)} weights, got {len(self.weights)}")
-        if any((not np.isfinite(float(w))) or float(w) < 0.0 for w in self.weights):
+    def __init__(self, weights: Sequence[float] | None = None) -> None:
+        explicit = weights is not None
+        w_tup = tuple(float(w) for w in weights) if weights is not None else DEFAULT_L1_EBM_WEIGHTS
+        if len(w_tup) != len(FEATURE_NAMES):
+            raise ValueError(f"DecoupledL1EBM expected {len(FEATURE_NAMES)} weights, got {len(w_tup)}")
+        if any((not np.isfinite(w)) or w < 0.0 for w in w_tup):
             raise ValueError("DecoupledL1EBM weights must be finite and non-negative")
+        object.__setattr__(self, "weights", w_tup)
+        object.__setattr__(self, "_explicit_weights", explicit)
+
+    def _use_phi0_unit_weights(self, phi: PhiEvidence) -> bool:
+        return phi.backend_name == "phi0_v2" and not self._explicit_weights
 
     def _effective_weights(self, phi: PhiEvidence) -> np.ndarray:
-        w = _UNIT_L3_WEIGHTS if (phi.backend_name == "phi0_v2" and self.weights == DEFAULT_L1_EBM_WEIGHTS) else self.weights
-        return np.asarray(w, dtype=np.float64)
+        return np.asarray(_UNIT_L3_WEIGHTS if self._use_phi0_unit_weights(phi) else self.weights, dtype=np.float64)
 
     def evaluate(
         self, doc: RhythmGrammarDocument, phi: PhiEvidence, *,
@@ -131,20 +134,15 @@ class DecoupledL1EBM:
         scope_us: tuple[int, int] | None = None, soft_hits_us: Sequence[int] | None = None, extra_soft_intent_nats: float = 0.0,
     ) -> L3ScoreBreakdown:
         """Score `doc`'s L1 macro structure strictly invariant to editable in-scope L2 subdivisions."""
-        return self.evaluate(
-            strip_editable_in_scope_l2(doc, scope_us), phi,
-            scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats,
-        )
+        return self.evaluate(strip_editable_in_scope_l2(doc, scope_us), phi, scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats)
 
     def evaluate_decoupled(
         self, doc: RhythmGrammarDocument, phi: PhiEvidence, *,
         scope_us: tuple[int, int] | None = None, soft_hits_us: Sequence[int] | None = None, extra_soft_intent_nats: float = 0.0,
     ) -> L3ScoreBreakdown:
         """Joint decoupled energy `E_L1_EBM(L1) + eps * (E_L3(L1, L2) - E_L3(L1, empty))`."""
-        if phi.backend_name == "phi0_v2" and self.weights == DEFAULT_L1_EBM_WEIGHTS:
-            return _breakdown_from_weighted_features(
-                _evaluate_l3_feature_vector(doc, phi, scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats)
-            )
+        if self._use_phi0_unit_weights(phi):
+            return _breakdown_from_weighted_features(_evaluate_l3_feature_vector(doc, phi, scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats))
         l1_doc = strip_editable_in_scope_l2(doc, scope_us)
         f_l1 = _evaluate_l3_feature_vector(l1_doc, phi, scope_us=scope_us, soft_hits_us=soft_hits_us, extra_soft_intent_nats=extra_soft_intent_nats)
         w_vec = self._effective_weights(phi)
