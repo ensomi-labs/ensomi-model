@@ -10,7 +10,7 @@ strictly decoupled from conditional Stage-2 Layer-2 microstructure decoding.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Sequence
 
 import numpy as np
@@ -98,28 +98,28 @@ def strip_editable_in_scope_l2(
     return doc if len(kept) == len(doc.l2MicroSpans) else replace(doc, l2MicroSpans=kept)
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class DecoupledL1EBM:
     """Convex non-negative Layer-1 macro-hypothesis energy implementing `L3Objective`."""
 
-    weights: tuple[float, ...]
-    _explicit_weights: bool = field(init=False, repr=False)
+    weights: tuple[float, ...] | None = None
 
-    def __init__(self, weights: Sequence[float] | None = None) -> None:
-        explicit = weights is not None
-        w_tup = tuple(float(w) for w in weights) if weights is not None else DEFAULT_L1_EBM_WEIGHTS
+    def __post_init__(self) -> None:
+        if self.weights is None:
+            return
+        w_tup = tuple(float(w) for w in self.weights)
         if len(w_tup) != len(FEATURE_NAMES):
             raise ValueError(f"DecoupledL1EBM expected {len(FEATURE_NAMES)} weights, got {len(w_tup)}")
         if any((not np.isfinite(w)) or w < 0.0 for w in w_tup):
             raise ValueError("DecoupledL1EBM weights must be finite and non-negative")
         object.__setattr__(self, "weights", w_tup)
-        object.__setattr__(self, "_explicit_weights", explicit)
 
     def _use_phi0_unit_weights(self, phi: PhiEvidence) -> bool:
-        return phi.backend_name == "phi0_v2" and not self._explicit_weights
+        return phi.backend_name == "phi0_v2" and self.weights is None
 
     def _effective_weights(self, phi: PhiEvidence) -> np.ndarray:
-        return np.asarray(_UNIT_L3_WEIGHTS if self._use_phi0_unit_weights(phi) else self.weights, dtype=np.float64)
+        w = _UNIT_L3_WEIGHTS if self._use_phi0_unit_weights(phi) else (DEFAULT_L1_EBM_WEIGHTS if self.weights is None else self.weights)
+        return np.asarray(w, dtype=np.float64)
 
     def evaluate(
         self, doc: RhythmGrammarDocument, phi: PhiEvidence, *,
